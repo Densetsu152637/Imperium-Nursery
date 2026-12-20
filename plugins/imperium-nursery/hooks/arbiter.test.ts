@@ -342,3 +342,17 @@ test('a subagent whose end never arrives is dropped after SUB_TTL_MS, so the pet
   s = advance(s, later, env)
   expect(name(s, later + 5000, env)).not.toBe('working')
 })
+
+test('a touch restarts the TTL of a subagent; a touch for an unknown source creates nothing', () => {
+  const env = envOf()
+  let s = started(env)
+  const t = T0 + 10_000
+  s = send(s, t, env, { type: 'spawn', source: 'busy', name: 'working' })
+  s = send(s, t + SUB_TTL_MS - 1000, env, { type: 'touch', source: 'busy' })
+  s = send(s, t + SUB_TTL_MS - 500, env, { type: 'touch', source: 'ghost' })
+  expect(Object.keys(s.sources)).toEqual(['main', 'busy'])
+  const later = t + SUB_TTL_MS + 5000
+  expect(name(advance(s, later, env), later + 5000, env)).toBe('working')
+  const gone = t + 2 * SUB_TTL_MS
+  expect(name(advance(s, gone, env), gone + 5000, env)).not.toBe('working')
+})

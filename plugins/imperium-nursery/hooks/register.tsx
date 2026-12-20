@@ -382,6 +382,7 @@ async function onToolCheck($: H<'tool.check'>[0], e: H<'tool.check'>[1], next: H
 async function onToolCall($: H<'tool.call'>[0], e: H<'tool.call'>[1], next: H<'tool.call'>[2]) {
   const source = e.agentId ?? 'main'
   const id = e.tool_use_id
+  if (e.agentId !== undefined) await act($, { type: 'touch', source })
   if (e.tool === 'AskUserQuestion') {
     blockedIds.add(id)
     await act($, { type: 'block', source, id })

@@ -8,7 +8,7 @@ const PLUGIN = 'imperium-nursery'
 const NOW = Date.parse('2026-10-23T12:00:00Z')
 const pane = { title: '', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} } as const
 
-type World = { clock: ReturnType<typeof mock.clock>; opened: { id: string; title?: string }[]; closed: string[]; logs: string[]; stored: Record<string, unknown> }
+type World = { clock: ReturnType<typeof mock.clock>; opened: { id: string; title?: string }[]; closed: string[]; logs: string[]; stored: Record<string, unknown>; envBroken: boolean }
 
 // The engine resolves a path like /pets to the current drive; the fake folder ignores the drive and the slashes.
 const norm = (p: string) => p.replace(/^[A-Za-z]:/, '').split(String.fromCharCode(92)).join('/')
@@ -27,15 +27,20 @@ type Opts = {
   stored?: Record<string, unknown>
   /** What the engine answers a tool call with. */
   tool?: (e: { command?: string }) => unknown | Promise<unknown>
+  /** The engine refuses to register the /pet command, which fails the session-start work. */
+  registerFails?: boolean
   /** What the engine answers a compaction with. */
   compact?: () => Promise<unknown>
 }
 
 const world = (on: On, o: Opts = {}): World => {
   const clock = mock.clock(on, { now: NOW })
-  mock.env(on, { CLAUDE_PETS_DIR: '/pets' })
+  on('env.get', (_$, e) => {
+    if (w.envBroken) throw new Error('env gone')
+    return { value: (e as { name?: string }).name === 'CLAUDE_PETS_DIR' ? '/pets' : undefined } as never
+  })
   const strips = o.strips ?? TINY_STRIPS
-  const w: World = { clock, opened: [], closed: [], logs: [], stored: { ...o.stored } }
+  const w: World = { clock, opened: [], closed: [], logs: [], stored: { ...o.stored }, envBroken: false }
   on('store.get', (_$, e) => ({ value: w.stored[e.key] }) as never)
   on('store.set', (_$, e) => {
     w.stored[e.key] = e.value
@@ -59,7 +64,7 @@ const world = (on: On, o: Opts = {}): World => {
       } as never
     return { deny: 'ENOENT' } as never
   })
-  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('command.register', (_$, e) => (o.registerFails ? ({ deny: 'refused' } as never) : { value: { command: e.name } }))
   on('ui.open', (_$, e) => {
     w.opened.push({ id: e.id, title: e.title })
     return { value: { isPlaced: true } }
@@ -364,4 +369,43 @@ test('the pet is chosen from the store on a later session', { options: { pet: 'o
   await start($)
   await w.clock.advance(3000)
   expect(await shown($)).toBe('idle')
+})
+
+test('a second session start keeps the state: no new pop-out, and the sleep timer still runs', { options: { pet: 'tiny' } }, async ($, on) => {
+  const w = await settled($, on)
+  expect(await shown($)).toBe('idle')
+  await start($)
+  expect(w.opened).toEqual([{ id: 'pet', title: 'Tiny' }])
+  expect(await shown($)).toBe('idle')
+  await w.clock.advance(6 * 60_000)
+  expect(await shown($)).toBe('sleeping')
+})
+
+test('a failing session start work is logged and does not break the session', { options: { pet: 'tiny' } }, async ($, on) => {
+  const w = world(on, { registerFails: true })
+  await start($)
+  expect(w.logs.some(l => l.includes('session start failed'))).toBe(true)
+})
+
+test('a failing timer is logged, not left as an unhandled rejection', { options: { pet: 'tiny' } }, async ($, on) => {
+  const w = await settled($, on)
+  w.envBroken = true
+  await w.clock.advance(6 * 60_000)
+  expect(w.logs.some(l => l.includes('timer failed'))).toBe(true)
+})
+
+test('a subagent that keeps calling tools is not dropped after the TTL; a silent one is', { options: { pet: 'tiny' } }, async ($, on) => {
+  const w = await settled($, on, { tool: () => ({ result: { stdout: 'ok', stderr: '', interrupted: false } }) })
+  const spawn = (id: string) =>
+    $.agent.spawn({ tool_use_id: id, prompt: 'Role: leaf', description: 'task', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, parentModel: 'm', background: false, fork: false } as never)
+  await spawn('t1')
+  await w.clock.advance(3000)
+  expect(await shown($)).toBe('working')
+  for (let i = 0; i < 4; i++) {
+    await w.clock.advance(20 * 60_000)
+    await $.tool.call({ tool: 'Read', agentId: 'a-t1' } as never)
+  }
+  expect(await shown($)).toBe('working')
+  await w.clock.advance(31 * 60_000)
+  expect(await shown($)).not.toBe('working')
 })

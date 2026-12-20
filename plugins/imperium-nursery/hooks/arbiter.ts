@@ -41,6 +41,8 @@ export type PetEvent =
   | { type: 'overlay'; source: string; name: string | null }
   | { type: 'spawn'; source: string; name: string }
   | { type: 'end'; source: string }
+  /** A subagent made progress (a tool call): it is alive, so its TTL restarts. */
+  | { type: 'touch'; source: string }
   | { type: 'block'; source: string; id: string }
   | { type: 'unblock'; source: string; id: string }
   | { type: 'shot'; name: string; source: string | null }
@@ -310,7 +312,7 @@ function step(s: PetsArbiter, env: Env, now: number): boolean {
   return false
 }
 
-const lastTouch = (src: PetsSource): number => Math.max(src.since, ...Object.values(src.waits))
+const lastTouch = (src: PetsSource): number => Math.max(src.since, src.touchedAt ?? 0, ...Object.values(src.waits))
 
 /** Drops subagent sources whose end event never arrived, so they cannot hold the pet in `working`. */
 function pruneSubs(s: PetsArbiter, now: number): void {
@@ -432,6 +434,11 @@ function apply(s: PetsArbiter, env: Env, ev: PetEvent, now: number): void {
         m.since = now
       } else delete s.sources[ev.source]
       return
+    case 'touch': {
+      const src = s.sources[ev.source]
+      if (src) src.touchedAt = now
+      return
+    }
     case 'block': {
       ensureSource(s, ev.source, now).waits[ev.id] = now
       wakeUp()

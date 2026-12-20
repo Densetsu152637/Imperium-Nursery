@@ -3,9 +3,11 @@
 const GIT_COMMIT = /(?:^|[\s;&|(])git(?:\s+(?:-[cC]\s+\S+|--[a-z-]+(?:=\S+)?))*\s+commit\b(?!.*--dry-run)/
 const GH_MERGE = /(?:^|[\s;&|(])gh\s+pr\s+merge\b/
 // A test runner counts only in command position: at the start, or after a separator,
-// subshell or quote, optionally behind a path (`.venv/bin/pytest`). `pip install pytest`
+// subshell or the quote of `bash -c`, optionally behind a wrapper (`uv run`, `sudo`, `env X=1`) and a path (`.venv/bin/pytest`). `pip install pytest`
 // and `cat pytest.ini` do not run tests.
-const CMD = String.raw`(?:^|[;&|("'])\s*(?:[\w.~:-]+[\\/])*`
+const SHELL_C = String.raw`(?:bash|sh|zsh|pwsh|powershell|cmd)(?:\.exe)?\s+(?:-\w*c|/c|-Command)\s+["']`
+const WRAPPERS = String.raw`(?:(?:(?:uv|poetry|pipenv|pdm|hatch)\s+run|time|sudo|env|nice|exec|command|[A-Za-z_]\w*=\S*)\s+)*`
+const CMD = String.raw`(?:^|[;&|(]|` + SHELL_C + String.raw`)\s*` + WRAPPERS + String.raw`(?:[\w.~:-]+[\\/])*`
 const runner = (pattern: string): RegExp => new RegExp(CMD + pattern + String.raw`\b`)
 const TEST_RUNNERS: RegExp[] = [
   runner(String.raw`(?:pytest|py\.test)(?:\.exe)?`),
