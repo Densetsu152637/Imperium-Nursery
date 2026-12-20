@@ -159,6 +159,19 @@ def safe_rel(pet_dir: Path, rel: object) -> Path | None:
     return target if target.is_relative_to(root) else None
 
 
+def safe_strips_dir(pet_dir: Path, pet: dict) -> Path | None:
+    """The strips folder from pet.json, or None unless it is a proper subfolder of the
+    package: not the package root and not the spritesheet's folder, so cutting strips
+    can never touch the atlas or other top-level art."""
+    strips = safe_rel(pet_dir, pet.get("stripsPath", "strips"))
+    if strips is None or strips == pet_dir.resolve():
+        return None
+    sheet = safe_rel(pet_dir, pet.get("spritesheetPath", "spritesheet.png"))
+    if sheet is not None and (strips == sheet.parent or strips == sheet):
+        return None
+    return strips
+
+
 def load_pet_json(path: Path) -> dict:
     with open(path, encoding="utf-8") as f:
         return json.load(f)

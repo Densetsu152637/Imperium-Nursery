@@ -35,15 +35,21 @@ def cut_strips(pet_dir: Path) -> list[str]:
     pet = pet_spec.load_pet_json(pet_dir / "pet.json")
     cw, ch = pet["cell"]["width"], pet["cell"]["height"]
     sheet = pet_spec.safe_rel(pet_dir, pet.get("spritesheetPath", "spritesheet.png"))
-    strips_dir = pet_spec.safe_rel(pet_dir, pet.get("stripsPath", "strips"))
+    strips_dir = pet_spec.safe_strips_dir(pet_dir, pet)
     if sheet is None or strips_dir is None:
-        raise ValueError("spritesheetPath and stripsPath must be relative paths inside the package")
+        raise ValueError(
+            "spritesheetPath must be a relative path inside the package and stripsPath a subfolder of it "
+            "(not the package or spritesheet folder)"
+        )
     atlas = Image.open(sheet).convert("RGBA")
     strips_dir.mkdir(parents=True, exist_ok=True)
-    for old in strips_dir.glob("*.png"):
-        old.unlink()
-    written = []
     anims = pet_spec.resolve_animations(pet)
+    # strips_dir is a dedicated subfolder (never the package or atlas folder), so its
+    # top-level PNGs are stale strips; the atlas is still skipped as a last guard.
+    for old in strips_dir.glob("*.png"):
+        if old.resolve() != sheet:
+            old.unlink()
+    written = []
     rows = atlas.height // ch
     for name, a in sorted(anims.items(), key=lambda kv: (kv[1].get("row") is None, kv[1].get("row"))):
         if not isinstance(a.get("row"), int) or not isinstance(a.get("frames"), int):
@@ -76,8 +82,11 @@ def install(pet_dir: Path, base: Path | None = None) -> Path:
     """
     pet = pet_spec.load_pet_json(pet_dir / "pet.json")
     dest = (base or Path.home() / ".claude" / "pets") / pet["id"]
-    if dest.exists() and dest.resolve() == pet_dir.resolve():
+    src_real, dest_real = pet_dir.resolve(), dest.resolve()
+    if dest.exists() and dest_real == src_real:
         return dest
+    if dest_real.is_relative_to(src_real) or src_real.is_relative_to(dest_real):
+        raise OSError(f"refusing to install: {pet_dir} and {dest} contain one another")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=f".{pet['id']}.", dir=dest.parent))
     staged = tmp / "pet"

@@ -31,6 +31,7 @@ import argparse
 import json
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 from PIL import Image
@@ -154,6 +155,10 @@ def derive_id(meta: dict, fallback: str) -> str:
     return slug(raw or fallback)
 
 
+def is_installed_pets_dir(path: Path) -> bool:
+    return path.resolve() == (Path.home() / ".claude" / "pets").resolve()
+
+
 def import_pet(
     src: Path,
     out_dir: Path,
@@ -173,22 +178,28 @@ def import_pet(
     if not pet_spec.PET_ID_RE.match(pet_id):
         raise ValueError(f"invalid id {pet_id!r}")
     atlas, (cw, ch) = convert_atlas(sheet, pixelate, cell, max_colors, ROWS_BY_VERSION[version])
-    pkg = out_dir / pet_id
-    pkg.mkdir(parents=True, exist_ok=True)
-    atlas.save(pkg / "spritesheet.png", optimize=True)
-    pet = pet_spec.default_pet_json(
-        pet_id,
-        (cw, ch),
-        displayName=str(first_key(meta, NAME_KEYS) or pet_id),
-        description=str(meta.get("description") or "Imported from a Codex pet."),
-        author=author or str(meta.get("author") or "unknown"),
-        license=license_id or str(meta.get("license") or "unspecified"),
-        importedFrom=f"codex-v{version}",
-    )
-    pet["pixelArt"] = {"maxColors": max_colors} if pixelate else False
-    (pkg / "pet.json").write_text(json.dumps(pet, indent=2) + "\n", encoding="utf-8")
-    package_pet.cut_strips(pkg)
-    return pkg
+    # Build in a scratch folder, validate, then replace the target atomically, so an
+    # existing package (or an installed pet) is never half-written.
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{pet_id}.build.", dir=out_dir) as scratch:
+        pkg = Path(scratch) / pet_id
+        pkg.mkdir()
+        atlas.save(pkg / "spritesheet.png", optimize=True)
+        pet = pet_spec.default_pet_json(
+            pet_id,
+            (cw, ch),
+            displayName=str(first_key(meta, NAME_KEYS) or pet_id),
+            description=str(meta.get("description") or "Imported from a Codex pet."),
+            author=author or str(meta.get("author") or "unknown"),
+            license=license_id or str(meta.get("license") or "unspecified"),
+            importedFrom=f"codex-v{version}",
+        )
+        pet["pixelArt"] = {"maxColors": max_colors} if pixelate else False
+        (pkg / "pet.json").write_text(json.dumps(pet, indent=2) + "\n", encoding="utf-8")
+        package_pet.cut_strips(pkg)
+        if not validate_pet.validate(pkg).ok and is_installed_pets_dir(out_dir):
+            raise ValueError(f"imported pet {pet_id!r} does not validate; not writing into the installed pets folder")
+        return package_pet.install(pkg, out_dir)
 
 
 def main(argv=None) -> int:

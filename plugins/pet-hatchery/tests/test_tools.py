@@ -375,6 +375,68 @@ class UntrustedPackageTests(ValidatorTests):
             self.assertEqual(package_pet.main([str(pet)]), 1)
             self.assertTrue(victim.exists(), bad)
 
+    def test_strips_path_at_the_package_or_sheet_folder_deletes_nothing(self):
+        for bad, sheet in ((".", "spritesheet.png"), ("./", "spritesheet.png"), ("art", "art/sheet.png"), ("art/", "art/sheet.png")):
+            def mut(p, bad=bad, sheet=sheet):
+                p.update(stripsPath=bad, spritesheetPath=sheet)
+            pet = self.make(mut, strips=False)
+            if "/" in sheet:
+                (pet / "art").mkdir()
+                (pet / "spritesheet.png").rename(pet / sheet)
+            other = pet / (bad.rstrip("/") if bad not in (".", "./") else ".") / "other.png"
+            other.write_bytes(b"keep")
+            with self.assertRaises(ValueError):
+                package_pet.cut_strips(pet)
+            self.assertTrue((pet / sheet).exists(), bad)
+            self.assertTrue(other.exists(), bad)
+            self.assertIn("strips-path-invalid", self.codes(validate_pet.validate(pet), "errors"))
+            self.assertEqual(package_pet.main([str(pet)]), 1)
+            self.assertTrue((pet / sheet).exists(), bad)
+
+    def test_install_refuses_when_source_and_destination_contain_one_another(self):
+        base = self.tmp / "pets"
+        pet = self.make()
+        inner = base / "tiny-pet" / "work"
+        shutil.copytree(pet, inner)
+        with self.assertRaises(OSError):
+            package_pet.install(inner, base)
+        self.assertTrue((inner / "pet.json").is_file())
+        # destination inside the source
+        with self.assertRaises(OSError):
+            package_pet.install(pet, pet / "sub")
+        self.assertTrue((pet / "pet.json").is_file())
+        self.assertFalse((pet / "sub").exists() and any((pet / "sub").rglob("sub")))
+
+    def test_import_into_an_existing_pet_keeps_it_when_the_import_fails(self):
+        out = self.tmp / "out"
+        old = out / "codex-pet"
+        old.mkdir(parents=True)
+        (old / "pet.json").write_text("{}")
+        real = package_pet.cut_strips
+        package_pet.cut_strips = lambda *a, **k: (_ for _ in ()).throw(OSError("boom"))
+        try:
+            with self.assertRaises(OSError):
+                import_codex_pet.import_pet(CodexImportTests.make_codex(self), out)
+        finally:
+            package_pet.cut_strips = real
+        self.assertEqual((old / "pet.json").read_text(), "{}")
+        self.assertEqual([p.name for p in out.iterdir()], ["codex-pet"])
+
+    def test_invalid_import_is_not_written_into_the_installed_pets_folder(self):
+        fake_home = self.tmp / "home"
+        pets = fake_home / ".claude" / "pets"
+        pets.mkdir(parents=True)
+        src = CodexImportTests.make_codex(self)
+        real_home, real_validate = Path.home, validate_pet.validate
+        Path.home = classmethod(lambda cls: fake_home)
+        validate_pet.validate = lambda pkg: type("Rep", (), {"ok": False})()
+        try:
+            with self.assertRaises(ValueError):
+                import_codex_pet.import_pet(src, pets)
+        finally:
+            Path.home, validate_pet.validate = real_home, real_validate
+        self.assertEqual(list(pets.iterdir()), [])
+
     def test_absolute_or_escaping_spritesheet_path_is_rejected(self):
         outside = self.tmp / "outside.png"
         Image.new("RGBA", (8 * 32, 22 * 32)).save(outside)

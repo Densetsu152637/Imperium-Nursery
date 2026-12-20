@@ -304,9 +304,9 @@ def validate(pet_dir: Path) -> Report:
 
     # strips
     strips_rel = pet.get("stripsPath", "strips")
-    strips_dir = pet_spec.safe_rel(pet_dir, strips_rel)
+    strips_dir = pet_spec.safe_strips_dir(pet_dir, pet)
     if strips_dir is None:
-        rep.error("strips-path-invalid", f"stripsPath {strips_rel!r} must be a relative path inside the package")
+        rep.error("strips-path-invalid", f"stripsPath {strips_rel!r} must be a relative subfolder of the package, not the package or spritesheet folder")
     largest = 0
     if atlas is not None and strips_dir is not None:
         if not strips_dir.is_dir():
