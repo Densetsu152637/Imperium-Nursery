@@ -54,6 +54,7 @@ Pets are pixel art. `tools/validate_pet.py` enforces these for v3 packages; impo
 ```
 
 - `id`: lowercase letters, digits and hyphens; equals the folder name.
+- `spritesheetPath` and `stripsPath`: paths relative to the package folder. An absolute path, or one that leaves the folder (`..`), is an error: `pet.json` is untrusted input, and the tools never read or delete outside the package.
 - `animations`: optional overrides keyed by animation name. Each value may set any field of an animation (below). A key that names no standard animation declares a **custom animation**; it must give `row` (22 or more, extending the atlas downward by whole rows), `frames`, `durations` and `fallback`.
 - Unknown top-level fields are ignored, so tools can add metadata.
 
