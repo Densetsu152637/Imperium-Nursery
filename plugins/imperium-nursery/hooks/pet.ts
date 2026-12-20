@@ -96,6 +96,7 @@ const posInt = (v: unknown, lo: number, hi: number): number | undefined =>
 const durationsOf = (v: unknown, frames: number): number[] | undefined => {
   const ok = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 1 && n <= 60000
   if (ok(v)) return rep(v, frames)
+  if (Array.isArray(v) && v.length === 1 && ok(v[0])) return rep(v[0], frames)
   if (Array.isArray(v) && v.length === frames && v.every(ok)) return [...v]
   return undefined
 }

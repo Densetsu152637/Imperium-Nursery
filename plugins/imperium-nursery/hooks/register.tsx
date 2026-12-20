@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, EventName, Hook, MatchedHook, Register } from 'claude-code'
 
 import type { PetsArbiter } from '../types'
 
@@ -151,7 +151,7 @@ async function getPet($: EngineInterface, id: string, now: number): Promise<PetE
     const name = f.name.slice(0, -4)
     // A base64 strip must fit the Svg element's limit with room for the rest of the fragment.
     if (Math.ceil(f.size / 3) * 4 > SVG_LIMIT - 2000) {
-      warnOnce($, `${id}/${name}`, `${id}: strip ${name}.png is too large to embed (96 KiB at most); its fallback is drawn instead`)
+      warnOnce($, `${id}/${name}`, `${id}: strip ${name}.png is too large to embed (96,804 bytes at most); its fallback is drawn instead`)
       continue
     }
     strips.set(name, { size: f.size, mtimeMs: f.mtimeMs })
@@ -219,11 +219,16 @@ function schedule($: EngineInterface, state: PetsArbiter, env: Env, at: number):
 }
 
 async function tick($: EngineInterface): Promise<void> {
-  const at = await $.clock.now()
-  const entry = await getPet($, await selected($), at)
-  const env = arbiterEnv(entry.loaded)
-  const next = await update($, arbiterAtom, prev => dispatch(prev ?? initial(at), { type: 'tick' }, at, env))
-  if (next) schedule($, next, env, at)
+  try {
+    const at = await $.clock.now()
+    const entry = await getPet($, await selected($), at)
+    const env = arbiterEnv(entry.loaded)
+    const next = await update($, arbiterAtom, prev => dispatch(prev ?? initial(at), { type: 'tick' }, at, env))
+    if (next) schedule($, next, env, at)
+  } catch (error) {
+    // A timer rejection must not become an unhandled one.
+    warnOnce($, `tick:${String(error)}`, `timer failed: ${String(error)}`)
+  }
 }
 
 /** Feeds the arbiter an event (or several, applied together at one instant). */
@@ -292,213 +297,252 @@ async function viewOf($: EngineInterface, at: number, size: number): Promise<Vie
 }
 
 // --- the module ---------------------------------------------------------------------------------
+// `register` only wires events to the named handlers below; each handler holds the logic.
 
-export const register: Register = (on, options) => {
-  opts = readOpts(options as Record<string, unknown>)
+type H<E extends EventName> = Parameters<Hook<E>>
+type CommandRun = Parameters<MatchedHook<'command.run', { command: typeof COMMAND }>>
+type PaneRender = Parameters<MatchedHook<'ui.render', { component: 'Pane'; requestId: typeof PANE }>>
 
-  on('session.start', async ($, e, next) => {
-    const started = await next(e)
-    await $.command.register({
-      name: COMMAND,
-      description: 'Your pet: status, use <id>, pat, hide, show, open, close',
-      argumentHint: '[use <id>|pat|hide|show|open|close]',
-    })
-    const stored = await $.store.get('pet')
-    await update($, selectionAtom, () => (typeof stored === 'string' && isPetId(stored) ? stored : opts.pet))
-    const isFirst = (await read($, arbiterAtom)) === null
-    // A hot reload keeps the state: only the timer is set again.
-    if (isFirst) await act($, { type: 'start' })
-    else {
-      const at = await $.clock.now()
-      const entry = await getPet($, await selected($), at)
-      const state = await read($, arbiterAtom)
-      if (state) schedule($, state, arbiterEnv(entry.loaded), at)
-    }
-    if (isFirst && opts.openAtStart) {
-      const at = await $.clock.now()
-      const entry = await getPet($, await selected($), at)
-      await $.ui.open({ id: PANE, title: entry.loaded?.def.displayName ?? 'Pet' })
-    }
-    return started
+async function onSessionStart($: H<'session.start'>[0], e: H<'session.start'>[1], next: H<'session.start'>[2]) {
+  const started = await next(e)
+  // The pet must never break the session it decorates.
+  try {
+    await startPet($)
+  } catch (error) {
+    warnOnce($, `start:${String(error)}`, `session start failed: ${String(error)}`)
+  }
+  return started
+}
+
+async function startPet($: EngineInterface): Promise<void> {
+  await $.command.register({
+    name: COMMAND,
+    description: 'Your pet: status, use <id>, pat, hide, show, open, close',
+    argumentHint: '[use <id>|pat|hide|show|open|close]',
   })
-
-  // --- the main conversation and its subagents ---
-  on('turn.start', async ($, e, next) => {
-    const started = await next(e)
-    if (e.agentId === undefined) await act($, { type: 'loop', source: 'main', name: 'working' })
-    else await act($, { type: 'ensure', source: e.agentId, name: 'working' })
-    return started
-  })
-
-  on('turn.complete', async ($, e, next) => {
-    const result = await next(e)
-    const source = e.agentId ?? 'main'
-    const reaction = e.reason === 'answer' ? 'jumping' : e.reason === 'aborted' ? null : 'failed'
-    const events: PetEvent[] = [{ type: 'end', source }]
-    if (reaction) events.push({ type: 'shot', name: reaction, source })
-    await act($, events)
-    return result
-  })
-
-  on('agent.spawn', async ($, e, next) => {
-    const started = await next(e)
-    if (started.deny !== undefined) return started
-    const id = started.agentId ?? e.tool_use_id
-    await act($, [
-      { type: 'shot', name: 'summoning', source: 'main' },
-      { type: 'spawn', source: id, name: isReviewer(e.subagentType, e.prompt) ? 'review' : 'working' },
-    ])
-    return started
-  })
-
-  // --- permission prompts and questions: the source is `waiting` until the call returns ---
-  on('tool.check', async ($, e, next) => {
-    const verdict = await next(e)
-    if (verdict.decision === 'ask' && e.approver !== 'host' && e.tool_use_id) {
-      blockedIds.add(e.tool_use_id)
-      await act($, { type: 'block', source: e.agentId ?? 'main', id: e.tool_use_id })
-    }
-    return verdict
-  })
-
-  on('tool.call', async ($, e, next) => {
-    const source = e.agentId ?? 'main'
-    const id = e.tool_use_id
-    if (e.tool === 'AskUserQuestion') {
-      blockedIds.add(id)
-      await act($, { type: 'block', source, id })
-    }
-    let result
-    try {
-      result = await next(e)
-    } finally {
-      if (blockedIds.delete(id)) await act($, { type: 'unblock', source, id })
-    }
-    if (result.deny !== undefined) await act($, { type: 'shot', name: 'confused', source })
-    else if (result.isError) await act($, { type: 'shot', name: looksDenied(result.text) ? 'confused' : 'failed', source })
-    else if ((e.tool === 'Bash' || e.tool === 'PowerShell') && typeof e.command === 'string' && isCelebration(e.command)) {
-      const out = result.result as { backgroundTaskId?: string } | undefined
-      // A command moved to the background has not finished: its exit is unknown.
-      if (!out?.backgroundTaskId) await act($, { type: 'shot', name: 'celebrating', source })
-    }
-    return result
-  })
-
-  on('session.compact', async ($, e, next) => {
-    if (e.trigger === 'precompute' || e.agentId !== undefined) return next(e)
-    await act($, { type: 'overlay', source: 'main', name: 'eating' })
-    try {
-      return await next(e)
-    } finally {
-      await act($, { type: 'overlay', source: 'main', name: null })
-    }
-  })
-
-  // --- /pet ---
-  on('command.run', { command: COMMAND }, async ($, e) => {
-    const [sub = '', ...rest] = e.args.trim().split(/\s+/)
-    const arg = rest.join(' ')
+  const stored = await $.store.get('pet')
+  await update($, selectionAtom, () => (typeof stored === 'string' && isPetId(stored) ? stored : opts.pet))
+  const isFirst = (await read($, arbiterAtom)) === null
+  // A hot reload keeps the state: only the timer is set again.
+  if (isFirst) await act($, { type: 'start' })
+  else {
     const at = await $.clock.now()
-    const id = await selected($)
-    const entry = await getPet($, id, at)
-    const name = entry.loaded?.def.displayName ?? 'Pet'
-    switch (sub.toLowerCase()) {
-      case '':
-      case 'status': {
-        const root = await petsRoot($)
-        let installed: string[] = []
-        try {
-          installed = root ? (await $.fs.list(root)).filter(f => f.kind === 'dir' && isPetId(f.name)).map(f => f.name) : []
-        } catch {
-          installed = []
-        }
-        const state = (await read($, arbiterAtom)) ?? initial(at)
-        const cur = current(state, at, arbiterEnv(entry.loaded))
-        const lines = entry.loaded
-          ? [`Pet: ${name} (${id}), ${cur.isHidden ? 'hidden' : `animation ${resolveAnimation(entry.loaded.catalog, cur.name)}`}`]
-          : [`Pet: ${id} is not loadable: ${entry.error}`]
-        lines.push(`Installed in ${root ?? 'no folder'}: ${installed.length ? installed.join(', ') : 'none'}`)
-        return { text: lines.join('\n') }
-      }
-      case 'use': {
-        const want = arg.trim()
-        if (!want) return { text: 'Usage: /pet use <id>' }
-        const target = await getPet($, want, at)
-        if (!target.loaded) return { text: `Cannot use "${want}": ${target.error}` }
-        await $.store.set('pet', want)
-        await update($, selectionAtom, () => want)
-        await act($, { type: 'show' })
-        if ((await $.ui.panes()).some(p => p.id === PANE)) await $.ui.open({ id: PANE, title: target.loaded.def.displayName })
-        return { text: `Now using ${target.loaded.def.displayName} (${want}).` }
-      }
-      case 'pat':
-        await act($, { type: 'shot', name: 'petted', source: 'main' })
-        return { text: `You pat ${name}.` }
-      case 'hide':
-        await act($, { type: 'hide' })
-        return { text: `${name} ducks out of sight.` }
-      case 'show':
-        await act($, { type: 'show' })
-        return { text: `${name} pops out.` }
-      case 'open':
-        await $.ui.open({ id: PANE, title: name })
-        return { text: 'Pet pane opened.' }
-      case 'close':
-        await $.ui.close({ id: PANE })
-        return { text: 'Pet pane closed.' }
-      default:
-        return { text: 'Usage: /pet [status|use <id>|pat|hide|show|open|close]' }
-    }
-  })
-
-  // --- the pane ---
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const ui = $.ui.resolve(e)
-    const { Box, Text, Button } = ui
+    const entry = await getPet($, await selected($), at)
+    const state = await read($, arbiterAtom)
+    if (state) schedule($, state, arbiterEnv(entry.loaded), at)
+  }
+  if (isFirst && opts.openAtStart) {
     const at = await $.clock.now()
-    const columns = e.props.bodyColumns || 40
-    // About 8 CSS px per column; the pet never draws wider than the pane.
-    const size = Math.max(24, Math.min(opts.size, columns * 8 - 8))
-    const view = await viewOf($, at, size)
-    const pat = <Button key="pat" label="pat" plain onPress={() => void act($, { type: 'shot', name: 'petted', source: 'main' })} />
+    const entry = await getPet($, await selected($), at)
+    await $.ui.open({ id: PANE, title: entry.loaded?.def.displayName ?? 'Pet' })
+  }
+}
 
-    if (view.kind === 'missing') {
-      return (
-        <Box flexDirection="column">
-          <Text dimColor>{view.reason}</Text>
-          <Text dimColor>Put a pet package in ~/.claude/pets/&lt;id&gt;/ and run /pet use &lt;id&gt;.</Text>
-        </Box>
-      )
-    }
-    const d = view.drawn
-    if (d.isHidden) {
-      return (
-        <Box flexDirection="column">
-          <Text dimColor>{d.displayName} is out of sight. /pet show brings it back.</Text>
-        </Box>
-      )
-    }
-    if ('Svg' in ui) {
-      const { Svg } = ui
-      return (
-        <Box flexDirection="column" alignItems="flex-start">
-          <Svg source={d.svg} alt={`${d.displayName}: ${d.animation}`} width={d.width} height={d.height} />
-          <Text dimColor>
-            {d.displayName} · {d.animation}
-          </Text>
-          {pat}
-        </Box>
-      )
-    }
-    // The terminal has an Image element, but it takes a whole PNG and the mod cannot crop a
-    // frame out of a strip, so the terminal gets a line of text.
+// --- the main conversation and its subagents ---
+async function onTurnStart($: H<'turn.start'>[0], e: H<'turn.start'>[1], next: H<'turn.start'>[2]) {
+  const started = await next(e)
+  if (e.agentId === undefined) await act($, { type: 'loop', source: 'main', name: 'working' })
+  else await act($, { type: 'ensure', source: e.agentId, name: 'working' })
+  return started
+}
+
+async function onTurnComplete($: H<'turn.complete'>[0], e: H<'turn.complete'>[1], next: H<'turn.complete'>[2]) {
+  const result = await next(e)
+  const source = e.agentId ?? 'main'
+  const reaction = e.reason === 'answer' ? 'jumping' : e.reason === 'aborted' ? null : 'failed'
+  const events: PetEvent[] = [{ type: 'end', source }]
+  if (reaction) events.push({ type: 'shot', name: reaction, source })
+  await act($, events)
+  return result
+}
+
+async function onAgentSpawn($: H<'agent.spawn'>[0], e: H<'agent.spawn'>[1], next: H<'agent.spawn'>[2]) {
+  const started = await next(e)
+  if (started.deny !== undefined) return started
+  const events: PetEvent[] = [{ type: 'shot', name: 'summoning', source: 'main' }]
+  // Without an agentId no later turn event can end the source, so none is created here:
+  // the agent's own turn.start makes it, and its turn.complete ends it.
+  if (started.agentId !== undefined) {
+    events.push({ type: 'spawn', source: started.agentId, name: isReviewer(e.subagentType, e.prompt) ? 'review' : 'working' })
+  }
+  await act($, events)
+  return started
+}
+
+// --- permission prompts and questions: the source is `waiting` until the call returns ---
+async function onToolCheck($: H<'tool.check'>[0], e: H<'tool.check'>[1], next: H<'tool.check'>[2]) {
+  const verdict = await next(e)
+  if (verdict.decision === 'ask' && e.approver !== 'host' && e.tool_use_id) {
+    blockedIds.add(e.tool_use_id)
+    await act($, { type: 'block', source: e.agentId ?? 'main', id: e.tool_use_id })
+  }
+  return verdict
+}
+
+async function onToolCall($: H<'tool.call'>[0], e: H<'tool.call'>[1], next: H<'tool.call'>[2]) {
+  const source = e.agentId ?? 'main'
+  const id = e.tool_use_id
+  if (e.tool === 'AskUserQuestion') {
+    blockedIds.add(id)
+    await act($, { type: 'block', source, id })
+  }
+  let result
+  try {
+    result = await next(e)
+  } finally {
+    if (blockedIds.delete(id)) await act($, { type: 'unblock', source, id })
+  }
+  if (result.deny !== undefined) await act($, { type: 'shot', name: 'confused', source })
+  else if (result.isError) await act($, { type: 'shot', name: looksDenied(result.text) ? 'confused' : 'failed', source })
+  else if ((e.tool === 'Bash' || e.tool === 'PowerShell') && typeof e.command === 'string' && isCelebration(e.command)) {
+    const out = result.result as { backgroundTaskId?: string } | undefined
+    // A command moved to the background has not finished: its exit is unknown.
+    if (!out?.backgroundTaskId) await act($, { type: 'shot', name: 'celebrating', source })
+  }
+  return result
+}
+
+async function onCompact($: H<'session.compact'>[0], e: H<'session.compact'>[1], next: H<'session.compact'>[2]) {
+  if (e.trigger === 'precompute' || e.agentId !== undefined) return next(e)
+  await act($, { type: 'overlay', source: 'main', name: 'eating' })
+  try {
+    return await next(e)
+  } finally {
+    await act($, { type: 'overlay', source: 'main', name: null })
+  }
+}
+
+// --- /pet ---
+type PetCtx = { at: number; id: string; entry: PetEntry; name: string; arg: string }
+type CommandText = { text: string }
+
+async function petStatus($: EngineInterface, c: PetCtx): Promise<CommandText> {
+  const root = await petsRoot($)
+  let installed: string[] = []
+  try {
+    installed = root ? (await $.fs.list(root)).filter(f => f.kind === 'dir' && isPetId(f.name)).map(f => f.name) : []
+  } catch {
+    installed = []
+  }
+  const state = (await read($, arbiterAtom)) ?? initial(c.at)
+  const cur = current(state, c.at, arbiterEnv(c.entry.loaded))
+  const lines = c.entry.loaded
+    ? [`Pet: ${c.name} (${c.id}), ${cur.isHidden ? 'hidden' : `animation ${resolveAnimation(c.entry.loaded.catalog, cur.name)}`}`]
+    : [`Pet: ${c.id} is not loadable: ${c.entry.error}`]
+  lines.push(`Installed in ${root ?? 'no folder'}: ${installed.length ? installed.join(', ') : 'none'}`)
+  return { text: lines.join('\n') }
+}
+
+async function petUse($: EngineInterface, c: PetCtx): Promise<CommandText> {
+  const want = c.arg.trim()
+  if (!want) return { text: 'Usage: /pet use <id>' }
+  const target = await getPet($, want, c.at)
+  if (!target.loaded) return { text: `Cannot use "${want}": ${target.error}` }
+  await $.store.set('pet', want)
+  await update($, selectionAtom, () => want)
+  await act($, { type: 'show' })
+  if ((await $.ui.panes()).some(p => p.id === PANE)) await $.ui.open({ id: PANE, title: target.loaded.def.displayName })
+  return { text: `Now using ${target.loaded.def.displayName} (${want}).` }
+}
+
+async function petDo($: EngineInterface, ev: PetEvent, text: string): Promise<CommandText> {
+  await act($, ev)
+  return { text }
+}
+
+async function petPane($: EngineInterface, c: PetCtx, open: boolean): Promise<CommandText> {
+  if (open) await $.ui.open({ id: PANE, title: c.name })
+  else await $.ui.close({ id: PANE })
+  return { text: open ? 'Pet pane opened.' : 'Pet pane closed.' }
+}
+
+async function onCommand($: CommandRun[0], e: CommandRun[1]) {
+  const [sub = '', ...rest] = e.args.trim().split(/\s+/)
+  const at = await $.clock.now()
+  const id = await selected($)
+  const entry = await getPet($, id, at)
+  const c: PetCtx = { at, id, entry, name: entry.loaded?.def.displayName ?? 'Pet', arg: rest.join(' ') }
+  switch (sub.toLowerCase()) {
+    case '':
+    case 'status':
+      return petStatus($, c)
+    case 'use':
+      return petUse($, c)
+    case 'pat':
+      return petDo($, { type: 'shot', name: 'petted', source: 'main' }, `You pat ${c.name}.`)
+    case 'hide':
+      return petDo($, { type: 'hide' }, `${c.name} ducks out of sight.`)
+    case 'show':
+      return petDo($, { type: 'show' }, `${c.name} pops out.`)
+    case 'open':
+      return petPane($, c, true)
+    case 'close':
+      return petPane($, c, false)
+    default:
+      return { text: 'Usage: /pet [status|use <id>|pat|hide|show|open|close]' }
+  }
+}
+
+// --- the pane ---
+async function onRender($: PaneRender[0], e: PaneRender[1]) {
+  const ui = $.ui.resolve(e)
+  const { Box, Text, Button } = ui
+  const at = await $.clock.now()
+  const columns = e.props.bodyColumns || 40
+  // About 8 CSS px per column; the pet never draws wider than the pane.
+  const size = Math.max(24, Math.min(opts.size, columns * 8 - 8))
+  const view = await viewOf($, at, size)
+  const pat = <Button key="pat" label="pat" plain onPress={() => void act($, { type: 'shot', name: 'petted', source: 'main' })} />
+
+  if (view.kind === 'missing') {
     return (
       <Box flexDirection="column">
-        <Text>
+        <Text dimColor>{view.reason}</Text>
+        <Text dimColor>Put a pet package in ~/.claude/pets/&lt;id&gt;/ and run /pet use &lt;id&gt;.</Text>
+      </Box>
+    )
+  }
+  const d = view.drawn
+  if (d.isHidden) {
+    return (
+      <Box flexDirection="column">
+        <Text dimColor>{d.displayName} is out of sight. /pet show brings it back.</Text>
+      </Box>
+    )
+  }
+  if ('Svg' in ui) {
+    const { Svg } = ui
+    return (
+      <Box flexDirection="column" alignItems="flex-start">
+        <Svg source={d.svg} alt={`${d.displayName}: ${d.animation}`} width={d.width} height={d.height} />
+        <Text dimColor>
           {d.displayName} · {d.animation}
         </Text>
         {pat}
       </Box>
     )
-  })
+  }
+  // The terminal has an Image element, but it takes a whole PNG and the mod cannot crop a
+  // frame out of a strip, so the terminal gets a line of text.
+  return (
+    <Box flexDirection="column">
+      <Text>
+        {d.displayName} · {d.animation}
+      </Text>
+      {pat}
+    </Box>
+  )
+}
+
+export const register: Register = (on, options) => {
+  opts = readOpts(options as Record<string, unknown>)
+  on('session.start', onSessionStart)
+  on('turn.start', onTurnStart)
+  on('turn.complete', onTurnComplete)
+  on('agent.spawn', onAgentSpawn)
+  on('tool.check', onToolCheck)
+  on('tool.call', onToolCall)
+  on('session.compact', onCompact)
+  on('command.run', { command: COMMAND }, onCommand)
+  on('ui.render', { component: 'Pane', requestId: PANE }, onRender)
 }

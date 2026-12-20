@@ -2,12 +2,17 @@
 
 const GIT_COMMIT = /(?:^|[\s;&|(])git(?:\s+(?:-[cC]\s+\S+|--[a-z-]+(?:=\S+)?))*\s+commit\b(?!.*--dry-run)/
 const GH_MERGE = /(?:^|[\s;&|(])gh\s+pr\s+merge\b/
+// A test runner counts only in command position: at the start, or after a separator,
+// subshell or quote, optionally behind a path (`.venv/bin/pytest`). `pip install pytest`
+// and `cat pytest.ini` do not run tests.
+const CMD = String.raw`(?:^|[;&|("'])\s*(?:[\w.~:-]+[\\/])*`
+const runner = (pattern: string): RegExp => new RegExp(CMD + pattern + String.raw`\b`)
 const TEST_RUNNERS: RegExp[] = [
-  /(?:^|[\s;&|("'\/])(?:pytest|py\.test)\b/,
-  /\bpython3?(?:\.exe)?\s+-m\s+(?:pytest|unittest)\b/,
-  /(?:^|[\s;&|(])(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b/,
-  /(?:^|[\s;&|(])cargo\s+test\b/,
-  /(?:^|[\s;&|(])go\s+test\b/,
+  runner(String.raw`(?:pytest|py\.test)(?:\.exe)?`),
+  runner(String.raw`python3?(?:\.exe)?\s+-m\s+(?:pytest|unittest)`),
+  runner(String.raw`(?:npm|pnpm|yarn)\s+(?:run\s+)?test`),
+  runner(String.raw`cargo\s+test`),
+  runner(String.raw`go\s+test`),
   /\bclaude(?:\.exe)?["']?\s+plugin\s+test\b/,
 ]
 

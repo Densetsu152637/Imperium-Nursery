@@ -20,6 +20,10 @@ type Opts = {
   strips?: Record<string, string>
   sizes?: Record<string, number>
   withPet?: boolean
+  /** The engine's spawn result carries no agentId. */
+  noAgentId?: boolean
+  /** What the engine answers a permission check with. */
+  check?: { decision: string }
   stored?: Record<string, unknown>
   /** What the engine answers a tool call with. */
   tool?: (e: { command?: string }) => unknown | Promise<unknown>
@@ -72,7 +76,8 @@ const world = (on: On, o: Opts = {}): World => {
   on('session.start', async () => ({ cwd: '/repo' }) as never)
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }) as never)
-  on('agent.spawn', (_$, e) => ({ model: 'claude-opus-5-5', agentId: `a-${e.tool_use_id}` }))
+  on('agent.spawn', (_$, e) => ({ model: 'claude-opus-5-5', agentId: o.noAgentId ? undefined : `a-${e.tool_use_id}` }))
+  if (o.check) on('tool.check', () => o.check as never)
   if (o.tool) on('tool.call', (_$, e) => o.tool!(e as { command?: string }) as never)
   if (o.compact) on('session.compact', () => o.compact!() as never)
   return w
@@ -150,7 +155,7 @@ test('the terminal draws a line of text, not an image', { options: { pet: 'tiny'
   await ui.unmount()
 })
 
-test('a press on the pat button pets the pet; the Svg itself cannot be pressed', { options: { pet: 'tiny' } }, async ($, on) => {
+test('a press on the pat button pets the pet', { options: { pet: 'tiny' } }, async ($, on) => {
   const w = await settled($, on)
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await draw($, surface)
@@ -204,6 +209,8 @@ test('tool results: errors fail, refusals confuse, commits and tests celebrate',
   await after('git commit -m x', 'celebrating')
   await after('gh pr merge 3', 'celebrating', 'PowerShell')
   await after('pytest -q', 'celebrating')
+  await after('pip install pytest', 'idle')
+  await after('cat pytest.ini', 'idle')
   await after('go test ./...', 'celebrating')
   await after('ls', 'idle')
   await after('bg', 'idle')
@@ -245,6 +252,37 @@ test('a subagent: summoning, then a glance toward it, then its loop; reviewers u
   await spawn('t2', 'Role: leaf; Profile: critic')
   await w.clock.advance(2300)
   expect(await shown($)).toBe('review')
+})
+
+test('a spawn result without an agentId makes no source that could stay behind', { options: { pet: 'tiny' } }, async ($, on) => {
+  const w = await settled($, on, { noAgentId: true })
+  await $.agent.spawn({ tool_use_id: 't1', prompt: 'Role: leaf', description: 'task', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, parentModel: 'm', background: false, fork: false } as never)
+  expect(await shown($)).toBe('summoning')
+  await w.clock.advance(5000)
+  expect(await shown($)).toBe('idle')
+})
+
+test('a permission prompt holds waiting until the call returns; a host-answered ask does not', { options: { pet: 'tiny' } }, async ($, on) => {
+  let release: () => void = () => {}
+  const w = await settled($, on, {
+    check: { decision: 'ask' },
+    tool: async () => {
+      await new Promise<void>(r => (release = r))
+      return { result: {} }
+    },
+  })
+  await $.tool.check({ tool: 'Bash', command: 'x', tool_use_id: 'u1', approver: 'user' } as never)
+  expect(await shown($)).toBe('waiting')
+  const pending = $.tool.call({ tool: 'Bash', command: 'x', tool_use_id: 'u1' } as never)
+  await w.clock.settle()
+  release()
+  await pending
+  await w.clock.advance(1000)
+  expect(await shown($)).not.toBe('waiting')
+  await w.clock.advance(5000)
+  expect(await shown($)).toBe('idle')
+  await $.tool.check({ tool: 'Bash', command: 'y', tool_use_id: 'u2', approver: 'host' } as never)
+  expect(await shown($)).toBe('idle')
 })
 
 test('compaction shows eating while it runs', { options: { pet: 'tiny' } }, async ($, on) => {

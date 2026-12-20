@@ -73,3 +73,9 @@ test('fallback resolution follows fallback until a drawn animation, ending at id
   expect(fallbackChain(c, 'celebrating')).toEqual(['celebrating', 'jumping', 'idle'])
   expect(resolveAnimation(c, 'dance')).toBe('idle')
 })
+
+test('a one-item durations list means one value for all frames, as the validator allows', () => {
+  const pet = ok(json({ animations: { idle: { durations: [150] }, dance: { row: 22, frames: 3, durations: [90], fallback: 'idle' } } }))
+  expect(pet.catalog.idle?.durations).toEqual([150, 150, 150, 150, 150, 150])
+  expect(pet.catalog.dance?.durations).toEqual([90, 90, 90])
+})

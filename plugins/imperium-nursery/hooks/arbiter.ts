@@ -49,6 +49,8 @@ export const COALESCE_MS = 1500
 export const MAIN_DIR = 180
 /** Directions handed to subagents in spawn order: the lower half, 90 to 270 degrees. */
 export const SUB_DIRS = [112.5, 247.5, 135, 225, 90, 270, 157.5, 202.5]
+/** A subagent source with no change for this long is dropped (its end event never came). */
+export const SUB_TTL_MS = 30 * 60_000
 export const FIDGET_MIN_MS = 20_000
 export const FIDGET_SPAN_MS = 40_000
 
@@ -308,7 +310,15 @@ function step(s: PetsArbiter, env: Env, now: number): boolean {
   return false
 }
 
+const lastTouch = (src: PetsSource): number => Math.max(src.since, ...Object.values(src.waits))
+
+/** Drops subagent sources whose end event never arrived, so they cannot hold the pet in `working`. */
+function pruneSubs(s: PetsArbiter, now: number): void {
+  for (const [id, src] of Object.entries(s.sources)) if (src.kind === 'sub' && now - lastTouch(src) >= SUB_TTL_MS) delete s.sources[id]
+}
+
 function run(s: PetsArbiter, env: Env, now: number): void {
+  pruneSubs(s, now)
   for (let i = 0; i < 64; i++) if (!step(s, env, now)) break
 }
 
@@ -490,6 +500,7 @@ export function nextWake(state: PetsArbiter, now: number, env: Env): number | nu
       if (env.sleepAfterMs > 0) times.push(s.activeAt + env.sleepAfterMs)
     }
   }
+  for (const src of Object.values(s.sources)) if (src.kind === 'sub') times.push(lastTouch(src) + SUB_TTL_MS)
   const future = times.filter(t => t > now)
   return future.length ? Math.min(...future) : null
 }
