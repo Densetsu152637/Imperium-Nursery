@@ -4,7 +4,7 @@
 Checks pet.json (schema, custom animations), the atlas (PNG, RGBA, size),
 the pixel-art rules per cell (<=128 px, binary alpha, <= maxColors colours,
 no pre-upscaled art), that unused cells are empty, that strips/<animation>.png
-exist, match the atlas and stay within 96 KiB, that idle is drawn, and that
+exist, match the atlas and stay within 96,804 bytes, that idle is drawn, and that
 every fallback chain reaches a drawn animation.
 
 Usage:
@@ -84,16 +84,16 @@ def check_animation_fields(name: str, a: dict, custom: bool, rep: Report, known:
     d = a.get("durations")
     if d is not None:
         seq = [d] if is_int(d) else d
-        if not isinstance(seq, list) or not seq or not all(is_int(x) and x > 0 for x in seq):
-            bad("durations must be a positive integer or a list of positive integers (ms)")
+        if not isinstance(seq, list) or not seq or not all(is_int(x) and 0 < x <= 60000 for x in seq):
+            bad("durations must be an integer from 1 to 60000 ms, or a list of them")
         elif is_int(frames) and len(seq) not in (1, frames) and not a.get("pose"):
             bad(f"durations has {len(seq)} values for {frames} frames (use 1 or {frames})")
     if "loop" in a and not isinstance(a["loop"], bool):
         bad("loop must be true or false")
     if "priority" in a and normalize_priority(a["priority"]) is None:
         bad("priority must be P0..P6")
-    if "minMs" in a and (not is_int(a["minMs"]) or a["minMs"] < 0):
-        bad("minMs must be a non-negative integer")
+    if "minMs" in a and (not is_int(a["minMs"]) or not 0 <= a["minMs"] <= 60000):
+        bad("minMs must be an integer from 0 to 60000")
     for ref in ("next", "fallback"):
         if a.get(ref) is not None and (not isinstance(a[ref], str) or a[ref] not in known):
             bad(f"{ref} names unknown animation {a[ref]!r}")
@@ -208,9 +208,9 @@ def validate(pet_dir: Path) -> Report:
 
     # atlas
     sheet_rel = pet.get("spritesheetPath", "spritesheet.png")
-    sheet_path = (pet_dir / sheet_rel) if isinstance(sheet_rel, str) else None
+    sheet_path = pet_spec.safe_rel(pet_dir, sheet_rel)
     atlas = None
-    if sheet_path is None or ".." in Path(sheet_rel).parts or not sheet_path.is_file():
+    if sheet_path is None or not sheet_path.is_file():
         rep.error("spritesheet-missing", f"spritesheet not found at {sheet_rel!r} (relative path inside the package)")
     else:
         try:
@@ -304,7 +304,9 @@ def validate(pet_dir: Path) -> Report:
 
     # strips
     strips_rel = pet.get("stripsPath", "strips")
-    strips_dir = pet_dir / strips_rel if isinstance(strips_rel, str) else None
+    strips_dir = pet_spec.safe_strips_dir(pet_dir, pet)
+    if strips_dir is None:
+        rep.error("strips-path-invalid", f"stripsPath {strips_rel!r} must be a relative subfolder of the package, not the package or spritesheet folder")
     largest = 0
     if atlas is not None and strips_dir is not None:
         if not strips_dir.is_dir():

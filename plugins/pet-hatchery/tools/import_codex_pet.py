@@ -11,7 +11,8 @@ missing keys are inferred (version from atlas size, sheet from the single sprite
 when it is opaque like pet_<hex>). Only the frames each animation uses are copied.
 
 Without --pixelate the art is kept as is and pet.json gets "pixelArt": false;
-validation then warns (and a strip over 96 KiB is still an error). With
+validation then warns, and the import is refused up front when a source cell is
+over 128 px (standard Codex cells are 192 x 208, so they need --pixelate). With
 --pixelate --cell N every cell is box-downscaled to N x N, alpha is binarised
 and all cells share a palette of at most --max-colors.
 
@@ -30,6 +31,7 @@ import argparse
 import json
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 from PIL import Image
@@ -58,8 +60,9 @@ def first_key(meta: dict, keys) -> object:
 def find_sheet(src_dir: Path, meta: dict) -> Path:
     """Named sheet if present, else the single spritesheet*.png/.webp in the folder."""
     rel = first_key(meta, SHEET_KEYS)
-    if rel and (src_dir / str(rel)).is_file():
-        return src_dir / str(rel)
+    named = pet_spec.safe_rel(src_dir, rel)
+    if named is not None and named.is_file():
+        return named
     found = sorted(p for p in src_dir.iterdir() if p.is_file() and p.stem.startswith("spritesheet") and p.suffix.lower() in (".png", ".webp"))
     if len(found) == 1:
         return found[0]
@@ -107,6 +110,11 @@ def convert_atlas(
         tw, th = max(1, round(sw * f)), max(1, round(sh * f))
         out_w = out_h = cell
     else:
+        if max(sw, sh) > pet_spec.CELL_MAX:
+            raise ValueError(
+                f"source cells are {sw}x{sh}, over the {pet_spec.CELL_MAX}px limit; "
+                "rerun with --pixelate --cell N (16-128)"
+            )
         out_w, out_h = sw, sh
     placed: list[tuple[int, int, Image.Image]] = []
     for name in pet_spec.ORDER:
@@ -147,6 +155,10 @@ def derive_id(meta: dict, fallback: str) -> str:
     return slug(raw or fallback)
 
 
+def is_installed_pets_dir(path: Path) -> bool:
+    return path.resolve() == (Path.home() / ".claude" / "pets").resolve()
+
+
 def import_pet(
     src: Path,
     out_dir: Path,
@@ -166,22 +178,31 @@ def import_pet(
     if not pet_spec.PET_ID_RE.match(pet_id):
         raise ValueError(f"invalid id {pet_id!r}")
     atlas, (cw, ch) = convert_atlas(sheet, pixelate, cell, max_colors, ROWS_BY_VERSION[version])
-    pkg = out_dir / pet_id
-    pkg.mkdir(parents=True, exist_ok=True)
-    atlas.save(pkg / "spritesheet.png", optimize=True)
-    pet = pet_spec.default_pet_json(
-        pet_id,
-        (cw, ch),
-        displayName=str(first_key(meta, NAME_KEYS) or pet_id),
-        description=str(meta.get("description") or "Imported from a Codex pet."),
-        author=author or str(meta.get("author") or "unknown"),
-        license=license_id or str(meta.get("license") or "unspecified"),
-        importedFrom=f"codex-v{version}",
-    )
-    pet["pixelArt"] = {"maxColors": max_colors} if pixelate else False
-    (pkg / "pet.json").write_text(json.dumps(pet, indent=2) + "\n", encoding="utf-8")
-    package_pet.cut_strips(pkg)
-    return pkg
+    target = (out_dir / pet_id).resolve()
+    if src_dir.resolve().is_relative_to(target):
+        raise ValueError(f"refusing to import: the target {out_dir / pet_id} is, or contains, the source {src_dir}")
+    # Build in a scratch folder, validate, then replace the target atomically, so an
+    # existing package (or an installed pet) is never half-written.
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{pet_id}.build.", dir=out_dir) as scratch:
+        pkg = Path(scratch) / pet_id
+        pkg.mkdir()
+        atlas.save(pkg / "spritesheet.png", optimize=True)
+        pet = pet_spec.default_pet_json(
+            pet_id,
+            (cw, ch),
+            displayName=str(first_key(meta, NAME_KEYS) or pet_id),
+            description=str(meta.get("description") or "Imported from a Codex pet."),
+            author=author or str(meta.get("author") or "unknown"),
+            license=license_id or str(meta.get("license") or "unspecified"),
+            importedFrom=f"codex-v{version}",
+        )
+        pet["pixelArt"] = {"maxColors": max_colors} if pixelate else False
+        (pkg / "pet.json").write_text(json.dumps(pet, indent=2) + "\n", encoding="utf-8")
+        package_pet.cut_strips(pkg)
+        if not validate_pet.validate(pkg).ok and is_installed_pets_dir(out_dir):
+            raise ValueError(f"imported pet {pet_id!r} does not validate; not writing into the installed pets folder")
+        return package_pet.install(pkg, out_dir)
 
 
 def main(argv=None) -> int:
@@ -210,7 +231,11 @@ def main(argv=None) -> int:
     rep = validate_pet.validate(pkg)
     print(validate_pet.render(rep, pkg))
     if rep.ok and a.install:
-        print(f"installed to {package_pet.install(pkg)}")
+        try:
+            print(f"installed to {package_pet.install(pkg)}")
+        except OSError as e:
+            print(f"error: cannot install {pkg}: {e}", file=sys.stderr)
+            return 1
     return 0 if rep.ok else 1
 
 

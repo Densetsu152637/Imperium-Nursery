@@ -33,7 +33,7 @@ Pets are pixel art. `tools/validate_pet.py` enforces these for v3 packages; impo
 2. Alpha is binary: every pixel is fully opaque (255) or fully transparent (0).
 3. At most `pixelArt.maxColors` opaque colours per cell (default 64, hard limit 256).
 4. Art is stored at its native pixel size, not pre-upscaled. The validator rejects a cell whose art is uniformly made of n x n blocks (n >= 2); downscale it, and let the renderer scale up with nearest-neighbour.
-5. Each strip PNG is at most 96 KiB, so a strip embedded as base64 (about 128 KiB) fits the desktop `Svg` element's 131,072-character limit with room for the row around it. Reduce colours, frame size, or detail if a strip is over.
+5. Each strip PNG is at most 96,804 bytes (about 94.5 KiB). Embedded as base64 that is 129,072 characters, which leaves 2,000 of the desktop `Svg` element's 131,072-character limit for the row around it. Reduce colours, frame size, or detail if a strip is over.
 
 ## pet.json
 
@@ -54,12 +54,13 @@ Pets are pixel art. `tools/validate_pet.py` enforces these for v3 packages; impo
 ```
 
 - `id`: lowercase letters, digits and hyphens; equals the folder name.
+- `spritesheetPath` and `stripsPath`: paths relative to the package folder. An absolute path, or one that leaves the folder (`..`), is an error: `pet.json` is untrusted input, and the tools never read or delete outside the package.
 - `animations`: optional overrides keyed by animation name. Each value may set any field of an animation (below). A key that names no standard animation declares a **custom animation**; it must give `row` (22 or more, extending the atlas downward by whole rows), `frames`, `durations` and `fallback`.
 - Unknown top-level fields are ignored, so tools can add metadata.
 
 ## Animations
 
-Each animation has: `row` (first atlas row), `frames` (1-16; more than 8 continues on the next row), `durations` (one value in ms per frame, or one value for all), `loop` (`true` for a state, `false` for a one-shot reaction; custom animations default to `false`), `priority` (`"P0"`-`"P6"` or an integer 0-6, below), `minMs` (minimum time on screen before another animation of the same or lower priority may replace it, default 600), `next` (one-shots only: what plays after; default: whatever loop wins), and `fallback` (the animation to use when this pet does not draw this one).
+Each animation has: `row` (first atlas row), `frames` (1-16; more than 8 continues on the next row), `durations` (one value in ms, 1-60000, per frame, or one value for all), `loop` (`true` for a state, `false` for a one-shot reaction; custom animations default to `false`), `priority` (`"P0"`-`"P6"` or an integer 0-6, below), `minMs` (minimum time on screen before another animation of the same or lower priority may replace it, default 600, at most 60000), `next` (one-shots only: what should play after; reserved and not yet honoured, because the mod always returns to whatever loop wins), and `fallback` (the animation to use when this pet does not draw this one).
 
 | Row | Name | Frames | Durations (ms) | Kind | Priority | Fallback | Codex v2 name |
 | --- | --- | --: | --- | --- | --- | --- | --- |
@@ -141,8 +142,8 @@ The `imperium-nursery` mod is self-contained: it exposes no interface to other m
 
 - It draws the pet in its own pane (id `pet`, titled with the pet's display name), opened at session start unless the `openAtStart` option is `off`, and toggled with `/pet open` and `/pet close`. It does not draw in the band above the prompt.
 - Desktop, VS Code and mobile: one `Svg` holding the current animation's strip as a `data:image/png;base64` image, cropped to one frame, scaled with nearest-neighbour to the `size` option (default 96 px) within the pane's width, and animated by CSS keyframes. The keyframes' negative `animation-delay` is computed from the time of drawing, so a redraw stays in phase.
-- Terminal: the current frame through the `Image` element where the terminal can show pictures; otherwise one line of text naming the pet and its animation.
-- Hidden (after `duck-in`): the pane shows nothing until `pop-out`.
+- Terminal: one line of text naming the pet and its animation. It never draws the image.
+- Hidden (after `duck-in`): the pane shows one line, "<name> is out of sight. /pet show brings it back.", until `pop-out`.
 
 ## Limitations and future work
 

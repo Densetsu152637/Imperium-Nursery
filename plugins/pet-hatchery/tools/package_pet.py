@@ -17,8 +17,10 @@ validation fails; nothing is installed in that case.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from PIL import Image
@@ -32,13 +34,22 @@ def cut_strips(pet_dir: Path) -> list[str]:
     """Write strips for every drawn animation; return their names."""
     pet = pet_spec.load_pet_json(pet_dir / "pet.json")
     cw, ch = pet["cell"]["width"], pet["cell"]["height"]
-    atlas = Image.open(pet_dir / pet.get("spritesheetPath", "spritesheet.png")).convert("RGBA")
-    strips_dir = pet_dir / pet.get("stripsPath", "strips")
+    sheet = pet_spec.safe_rel(pet_dir, pet.get("spritesheetPath", "spritesheet.png"))
+    strips_dir = pet_spec.safe_strips_dir(pet_dir, pet)
+    if sheet is None or strips_dir is None:
+        raise ValueError(
+            "spritesheetPath must be a relative path inside the package and stripsPath a subfolder of it "
+            "(not the package or spritesheet folder)"
+        )
+    atlas = Image.open(sheet).convert("RGBA")
     strips_dir.mkdir(parents=True, exist_ok=True)
-    for old in strips_dir.glob("*.png"):
-        old.unlink()
-    written = []
     anims = pet_spec.resolve_animations(pet)
+    # strips_dir is a dedicated subfolder (never the package or atlas folder), so its
+    # top-level PNGs are stale strips; the atlas is still skipped as a last guard.
+    for old in strips_dir.glob("*.png"):
+        if old.resolve() != sheet:
+            old.unlink()
+    written = []
     rows = atlas.height // ch
     for name, a in sorted(anims.items(), key=lambda kv: (kv[1].get("row") is None, kv[1].get("row"))):
         if not isinstance(a.get("row"), int) or not isinstance(a.get("frames"), int):
@@ -59,13 +70,40 @@ def cut_strips(pet_dir: Path) -> list[str]:
     return written
 
 
+# Scratch folders the hatch-pet skill keeps in the package folder; never installed.
+SCRATCH = ("__pycache__", ".git", "frames", "strips-src", "qa")
+
+
 def install(pet_dir: Path, base: Path | None = None) -> Path:
+    """Copy the package to <base>/<id>, replacing an existing copy atomically.
+
+    Installing a package onto itself is a no-op. The new copy is built in a
+    sibling temp folder first, so a failed copy never loses the installed pet.
+    """
     pet = pet_spec.load_pet_json(pet_dir / "pet.json")
     dest = (base or Path.home() / ".claude" / "pets") / pet["id"]
-    if dest.exists():
-        shutil.rmtree(dest)
+    src_real, dest_real = pet_dir.resolve(), dest.resolve()
+    if dest.exists() and dest_real == src_real:
+        return dest
+    if dest_real.is_relative_to(src_real) or src_real.is_relative_to(dest_real):
+        raise OSError(f"refusing to install: {pet_dir} and {dest} contain one another")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(pet_dir, dest, ignore=shutil.ignore_patterns("__pycache__", ".git"))
+    tmp = Path(tempfile.mkdtemp(prefix=f".{pet['id']}.", dir=dest.parent))
+    staged = tmp / "pet"
+    backup = tmp / "old"
+    try:
+        shutil.copytree(pet_dir, staged, ignore=shutil.ignore_patterns(*SCRATCH))
+        if dest.exists():
+            print(f"replacing the installed pet at {dest}", file=sys.stderr)
+            os.replace(dest, backup)
+        try:
+            os.replace(staged, dest)
+        except OSError:
+            if backup.exists():
+                os.replace(backup, dest)
+            raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     return dest
 
 
@@ -86,7 +124,11 @@ def main(argv=None) -> int:
     if not rep.ok:
         return 1
     if a.install or a.install_dir:
-        print(f"installed to {install(a.pet_dir, a.install_dir)}")
+        try:
+            print(f"installed to {install(a.pet_dir, a.install_dir)}")
+        except OSError as e:
+            print(f"error: cannot install {a.pet_dir}: {e}", file=sys.stderr)
+            return 1
     return 0
 
 

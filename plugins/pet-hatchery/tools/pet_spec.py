@@ -17,7 +17,7 @@ CELL_MIN = 16
 CELL_MAX = 128
 DEFAULT_MAX_COLORS = 64
 HARD_MAX_COLORS = 256
-MAX_STRIP_BYTES = 96 * 1024
+MAX_STRIP_BYTES = 96_804  # base64 of this fits the mod SVG_LIMIT (131,072) minus 2,000 of row markup
 DEFAULT_MIN_MS = 600
 DEFAULT_CUSTOM_PRIORITY = 4
 SPRITE_VERSION = 3
@@ -58,7 +58,7 @@ _TABLE = [
     _a(6, "waiting", 6, _d(150, 6, 260), True, 1, "idle", "waiting"),
     _a(7, "working", 6, _d(120, 6, 220), True, 4, "idle", "running"),
     _a(8, "review", 6, _d(150, 6, 280), True, 4, "working", "review"),
-    _a(9, "look", 16, [100], True, 6, "idle", None, pose=True),
+    _a(9, "look", 16, [600], False, 6, "idle", None, pose=True),
     _a(11, "sleeping", 6, [400], True, 6, "idle"),
     _a(12, "waking", 6, _d(120, 6, 200), False, 5, "idle"),
     _a(13, "summoning", 6, _d(120, 6, 240), False, 4, "waving"),
@@ -147,6 +147,29 @@ def atlas_rows(animations: dict[str, dict]) -> int:
 
 def cell_box(cell_w: int, cell_h: int, row: int, col: int) -> tuple[int, int, int, int]:
     return col * cell_w, row * cell_h, (col + 1) * cell_w, (row + 1) * cell_h
+
+
+def safe_rel(pet_dir: Path, rel: object) -> Path | None:
+    """Resolve a package-relative path from pet.json, or None if it is not a string
+    or escapes the package (absolute, ``..``, or a link out). pet.json is untrusted."""
+    if not isinstance(rel, str) or not rel:
+        return None
+    root = pet_dir.resolve()
+    target = (root / rel).resolve()
+    return target if target.is_relative_to(root) else None
+
+
+def safe_strips_dir(pet_dir: Path, pet: dict) -> Path | None:
+    """The strips folder from pet.json, or None unless it is a proper subfolder of the
+    package: not the package root and not the spritesheet's folder, so cutting strips
+    can never touch the atlas or other top-level art."""
+    strips = safe_rel(pet_dir, pet.get("stripsPath", "strips"))
+    if strips is None or strips == pet_dir.resolve():
+        return None
+    sheet = safe_rel(pet_dir, pet.get("spritesheetPath", "spritesheet.png"))
+    if sheet is not None and (strips == sheet.parent or strips == sheet):
+        return None
+    return strips
 
 
 def load_pet_json(path: Path) -> dict:

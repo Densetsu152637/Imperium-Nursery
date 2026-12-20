@@ -31,7 +31,7 @@ The normative contract is [pet-format-v3.md](../../docs/pet-format-v3.md). This 
 2. Binary alpha (0 or 255).
 3. At most `pixelArt.maxColors` opaque colours per cell (default 64, hard limit 256).
 4. Native pixel size, never pre-upscaled (no uniform n x n blocks).
-5. Each strip PNG at most 96 KiB.
+5. Each strip PNG at most 96,804 bytes.
 
 Fix guidance: `hatch-pet` references, `pixel-art-rules.md`.
 
@@ -60,7 +60,7 @@ Fix guidance: `hatch-pet` references, `pixel-art-rules.md`.
 
 ## Animations
 
-Each has `row`, `frames` (1-16), `durations` (ms per frame, or one value for all), `loop` (state vs one-shot), `priority` (P0-P6), `minMs` (default 600), `next` (one-shots only), `fallback`.
+Each has `row`, `frames` (1-16), `durations` (ms per frame, or one value for all), `loop` (state vs one-shot), `priority` (P0-P6), `minMs` (default 600), `next` (one-shots only; reserved, not yet honoured by the mod), `fallback`.
 
 | Row | Name | Frames | Kind | Priority | Fallback |
 | --- | --- | --: | --- | --- | --- |

@@ -14,7 +14,7 @@ The pet lives in a working folder (call it `WORK`, for example `./pets-work/<id>
 ## Workflow
 
 1. **Gather inputs.** Ask only for what is missing: a concept or character description, reference images, brand cues (colours, mascot, product), a name. Infer a short `id` (lowercase letters, digits, hyphens), a display name and a one-sentence description if the user gives none. Ask for an author and a licence (for pets derived from someone's brand or art, the user must have the right to use it).
-2. **Pick a cell size.** Pixel art, at most 128 x 128 per cell; recommend 32, 48, 64 or 96. Smaller reads as pixel art and keeps strips well under the 96 KiB limit; 64 suits detailed characters. Choose a colour budget (default 64 per cell).
+2. **Pick a cell size.** Pixel art, at most 128 x 128 per cell; recommend 32, 48, 64 or 96. Smaller reads as pixel art and keeps strips well under the 96,804-byte limit; 64 suits detailed characters. Choose a colour budget (default 64 per cell).
 3. **Choose an image source** (see [image-generation.md](references/image-generation.md#choosing-a-source)): discover what the session offers, ask the user which to use, or use the one they named. Never assume a vendor. Fall back to user-supplied art or a drawing script if nothing is available.
 4. **Make the canonical base sprite** (the `idle` frame, front/neutral pose) first. Show it to the user and get approval before generating anything else. Every later job conditions on this image. Optionally run it through `pixelate.py` to check it survives the cell size:
    ```text

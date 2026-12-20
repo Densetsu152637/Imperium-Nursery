@@ -34,9 +34,9 @@ Exit status 1 means errors; warnings do not fail.
 | `idle-not-drawn` | Row 0 is empty. | `idle` is mandatory; generate it first. |
 | `fallback-broken` | A chain of fallbacks never reaches a drawn animation. | For custom animations, give a `fallback` that reaches a drawn animation. |
 | `strip-missing`, `strip-mismatch` | `strips/` missing, stale or not equal to the atlas. | Run `package_pet.py WORK` (it regenerates strips) after every compose. |
-| `strip-too-large` | A strip PNG is over 96 KiB (the mod embeds it as base64 in an SVG). | Reduce colours (`--max-colors`), cell size, or detail (large flat areas compress best; avoid dithering and noise). Regenerate that row with a simpler design if needed. |
+| `strip-too-large` | A strip PNG is over 96,804 bytes (the mod embeds it as base64 in an SVG). | Reduce colours (`--max-colors`), cell size, or detail (large flat areas compress best; avoid dithering and noise). Regenerate that row with a simpler design if needed. |
 | `strip-orphan` (warning) | A strip belongs to no drawn animation. | Run `package_pet.py` again. |
-| `not-pixel-art` (warning) | `pixelArt` is false (imported). | Expected for imports without `--pixelate`. |
+| `not-pixel-art` (warning) | `pixelArt` is false (imported). | Expected for imports without `--pixelate` (only possible when the source cells are already 128 px or smaller). |
 
 ## Habits that keep the validator quiet
 

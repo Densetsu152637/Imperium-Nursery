@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { COALESCE_MS, SUB_DIRS, advance, current, dispatch, initial, isPlayable, lookIndex, nextWake, playMs } from './arbiter'
+import { COALESCE_MS, SUB_DIRS, SUB_TTL_MS, advance, current, dispatch, initial, isPlayable, lookIndex, nextWake, playMs } from './arbiter'
 import type { Env, PetEvent } from './arbiter'
 import { fallbackChain, resolveAnimation, standardCatalog, withDrawn } from './pet'
 import type { PetsArbiter } from '../types'
@@ -329,4 +329,30 @@ test('the same state and clock always give the same answer (the state is plain d
   s = send(s, T0 + 10_000, env, { type: 'loop', source: 'main', name: 'working' }, { type: 'spawn', source: 'a1', name: 'review' })
   const copy = JSON.parse(JSON.stringify(s)) as PetsArbiter
   for (const dt of [0, 500, 1300, 4000, 70_000]) expect(current(copy, T0 + 10_000 + dt, env)).toEqual(current(s, T0 + 10_000 + dt, env))
+})
+
+test('a subagent whose end never arrives is dropped after SUB_TTL_MS, so the pet can idle', () => {
+  const env = envOf()
+  let s = started(env)
+  const t = T0 + 10_000
+  s = send(s, t, env, { type: 'spawn', source: 'lost', name: 'working' })
+  expect(name(s, t + 5000, env)).toBe('working')
+  expect(nextWake(s, t + 5000, env)).not.toBeNull()
+  const later = t + SUB_TTL_MS + 1
+  s = advance(s, later, env)
+  expect(name(s, later + 5000, env)).not.toBe('working')
+})
+
+test('a touch restarts the TTL of a subagent; a touch for an unknown source creates nothing', () => {
+  const env = envOf()
+  let s = started(env)
+  const t = T0 + 10_000
+  s = send(s, t, env, { type: 'spawn', source: 'busy', name: 'working' })
+  s = send(s, t + SUB_TTL_MS - 1000, env, { type: 'touch', source: 'busy' })
+  s = send(s, t + SUB_TTL_MS - 500, env, { type: 'touch', source: 'ghost' })
+  expect(Object.keys(s.sources)).toEqual(['main', 'busy'])
+  const later = t + SUB_TTL_MS + 5000
+  expect(name(advance(s, later, env), later + 5000, env)).toBe('working')
+  const gone = t + 2 * SUB_TTL_MS
+  expect(name(advance(s, gone, env), gone + 5000, env)).not.toBe('working')
 })

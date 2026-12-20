@@ -8,7 +8,7 @@ const PLUGIN = 'imperium-nursery'
 const NOW = Date.parse('2026-10-23T12:00:00Z')
 const pane = { title: '', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} } as const
 
-type World = { clock: ReturnType<typeof mock.clock>; opened: { id: string; title?: string }[]; closed: string[]; logs: string[]; stored: Record<string, unknown> }
+type World = { clock: ReturnType<typeof mock.clock>; opened: { id: string; title?: string }[]; closed: string[]; logs: string[]; stored: Record<string, unknown>; envBroken: boolean }
 
 // The engine resolves a path like /pets to the current drive; the fake folder ignores the drive and the slashes.
 const norm = (p: string) => p.replace(/^[A-Za-z]:/, '').split(String.fromCharCode(92)).join('/')
@@ -20,18 +20,27 @@ type Opts = {
   strips?: Record<string, string>
   sizes?: Record<string, number>
   withPet?: boolean
+  /** The engine's spawn result carries no agentId. */
+  noAgentId?: boolean
+  /** What the engine answers a permission check with. */
+  check?: { decision: string }
   stored?: Record<string, unknown>
   /** What the engine answers a tool call with. */
   tool?: (e: { command?: string }) => unknown | Promise<unknown>
+  /** The engine refuses to register the /pet command, which fails the session-start work. */
+  registerFails?: boolean
   /** What the engine answers a compaction with. */
   compact?: () => Promise<unknown>
 }
 
 const world = (on: On, o: Opts = {}): World => {
   const clock = mock.clock(on, { now: NOW })
-  mock.env(on, { CLAUDE_PETS_DIR: '/pets' })
+  on('env.get', (_$, e) => {
+    if (w.envBroken) throw new Error('env gone')
+    return { value: (e as { name?: string }).name === 'CLAUDE_PETS_DIR' ? '/pets' : undefined } as never
+  })
   const strips = o.strips ?? TINY_STRIPS
-  const w: World = { clock, opened: [], closed: [], logs: [], stored: { ...o.stored } }
+  const w: World = { clock, opened: [], closed: [], logs: [], stored: { ...o.stored }, envBroken: false }
   on('store.get', (_$, e) => ({ value: w.stored[e.key] }) as never)
   on('store.set', (_$, e) => {
     w.stored[e.key] = e.value
@@ -55,7 +64,7 @@ const world = (on: On, o: Opts = {}): World => {
       } as never
     return { deny: 'ENOENT' } as never
   })
-  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('command.register', (_$, e) => (o.registerFails ? ({ deny: 'refused' } as never) : { value: { command: e.name } }))
   on('ui.open', (_$, e) => {
     w.opened.push({ id: e.id, title: e.title })
     return { value: { isPlaced: true } }
@@ -72,7 +81,8 @@ const world = (on: On, o: Opts = {}): World => {
   on('session.start', async () => ({ cwd: '/repo' }) as never)
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }) as never)
-  on('agent.spawn', (_$, e) => ({ model: 'claude-opus-5-5', agentId: `a-${e.tool_use_id}` }))
+  on('agent.spawn', (_$, e) => ({ model: 'claude-opus-5-5', agentId: o.noAgentId ? undefined : `a-${e.tool_use_id}` }))
+  if (o.check) on('tool.check', () => o.check as never)
   if (o.tool) on('tool.call', (_$, e) => o.tool!(e as { command?: string }) as never)
   if (o.compact) on('session.compact', () => o.compact!() as never)
   return w
@@ -150,7 +160,7 @@ test('the terminal draws a line of text, not an image', { options: { pet: 'tiny'
   await ui.unmount()
 })
 
-test('a press on the pat button pets the pet; the Svg itself cannot be pressed', { options: { pet: 'tiny' } }, async ($, on) => {
+test('a press on the pat button pets the pet', { options: { pet: 'tiny' } }, async ($, on) => {
   const w = await settled($, on)
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await draw($, surface)
@@ -204,6 +214,8 @@ test('tool results: errors fail, refusals confuse, commits and tests celebrate',
   await after('git commit -m x', 'celebrating')
   await after('gh pr merge 3', 'celebrating', 'PowerShell')
   await after('pytest -q', 'celebrating')
+  await after('pip install pytest', 'idle')
+  await after('cat pytest.ini', 'idle')
   await after('go test ./...', 'celebrating')
   await after('ls', 'idle')
   await after('bg', 'idle')
@@ -245,6 +257,37 @@ test('a subagent: summoning, then a glance toward it, then its loop; reviewers u
   await spawn('t2', 'Role: leaf; Profile: critic')
   await w.clock.advance(2300)
   expect(await shown($)).toBe('review')
+})
+
+test('a spawn result without an agentId makes no source that could stay behind', { options: { pet: 'tiny' } }, async ($, on) => {
+  const w = await settled($, on, { noAgentId: true })
+  await $.agent.spawn({ tool_use_id: 't1', prompt: 'Role: leaf', description: 'task', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, parentModel: 'm', background: false, fork: false } as never)
+  expect(await shown($)).toBe('summoning')
+  await w.clock.advance(5000)
+  expect(await shown($)).toBe('idle')
+})
+
+test('a permission prompt holds waiting until the call returns; a host-answered ask does not', { options: { pet: 'tiny' } }, async ($, on) => {
+  let release: () => void = () => {}
+  const w = await settled($, on, {
+    check: { decision: 'ask' },
+    tool: async () => {
+      await new Promise<void>(r => (release = r))
+      return { result: {} }
+    },
+  })
+  await $.tool.check({ tool: 'Bash', command: 'x', tool_use_id: 'u1', approver: 'user' } as never)
+  expect(await shown($)).toBe('waiting')
+  const pending = $.tool.call({ tool: 'Bash', command: 'x', tool_use_id: 'u1' } as never)
+  await w.clock.settle()
+  release()
+  await pending
+  await w.clock.advance(1000)
+  expect(await shown($)).not.toBe('waiting')
+  await w.clock.advance(5000)
+  expect(await shown($)).toBe('idle')
+  await $.tool.check({ tool: 'Bash', command: 'y', tool_use_id: 'u2', approver: 'host' } as never)
+  expect(await shown($)).toBe('idle')
 })
 
 test('compaction shows eating while it runs', { options: { pet: 'tiny' } }, async ($, on) => {
@@ -326,4 +369,43 @@ test('the pet is chosen from the store on a later session', { options: { pet: 'o
   await start($)
   await w.clock.advance(3000)
   expect(await shown($)).toBe('idle')
+})
+
+test('a second session start keeps the state: no new pop-out, and the sleep timer still runs', { options: { pet: 'tiny' } }, async ($, on) => {
+  const w = await settled($, on)
+  expect(await shown($)).toBe('idle')
+  await start($)
+  expect(w.opened).toEqual([{ id: 'pet', title: 'Tiny' }])
+  expect(await shown($)).toBe('idle')
+  await w.clock.advance(6 * 60_000)
+  expect(await shown($)).toBe('sleeping')
+})
+
+test('a failing session start work is logged and does not break the session', { options: { pet: 'tiny' } }, async ($, on) => {
+  const w = world(on, { registerFails: true })
+  await start($)
+  expect(w.logs.some(l => l.includes('session start failed'))).toBe(true)
+})
+
+test('a failing timer is logged, not left as an unhandled rejection', { options: { pet: 'tiny' } }, async ($, on) => {
+  const w = await settled($, on)
+  w.envBroken = true
+  await w.clock.advance(6 * 60_000)
+  expect(w.logs.some(l => l.includes('timer failed'))).toBe(true)
+})
+
+test('a subagent that keeps calling tools is not dropped after the TTL; a silent one is', { options: { pet: 'tiny' } }, async ($, on) => {
+  const w = await settled($, on, { tool: () => ({ result: { stdout: 'ok', stderr: '', interrupted: false } }) })
+  const spawn = (id: string) =>
+    $.agent.spawn({ tool_use_id: id, prompt: 'Role: leaf', description: 'task', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, parentModel: 'm', background: false, fork: false } as never)
+  await spawn('t1')
+  await w.clock.advance(3000)
+  expect(await shown($)).toBe('working')
+  for (let i = 0; i < 4; i++) {
+    await w.clock.advance(20 * 60_000)
+    await $.tool.call({ tool: 'Read', agentId: 'a-t1' } as never)
+  }
+  expect(await shown($)).toBe('working')
+  await w.clock.advance(31 * 60_000)
+  expect(await shown($)).not.toBe('working')
 })

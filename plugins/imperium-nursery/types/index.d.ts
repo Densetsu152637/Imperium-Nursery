@@ -36,6 +36,8 @@ export type PetsSource = {
   over: string | null
   /** When the current loop started. */
   since: number
+  /** When a tool call of this subagent last ran; keeps a long-running one from expiring. */
+  touchedAt?: number
   /** Pending prompts (tool_use_id -> when it began): any makes the source `waiting`. */
   waits: Record<string, number>
 }
