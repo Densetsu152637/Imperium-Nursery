@@ -11,7 +11,8 @@ missing keys are inferred (version from atlas size, sheet from the single sprite
 when it is opaque like pet_<hex>). Only the frames each animation uses are copied.
 
 Without --pixelate the art is kept as is and pet.json gets "pixelArt": false;
-validation then warns (and a strip over 96 KiB is still an error). With
+validation then warns, and the import is refused up front when a source cell is
+over 128 px (standard Codex cells are 192 x 208, so they need --pixelate). With
 --pixelate --cell N every cell is box-downscaled to N x N, alpha is binarised
 and all cells share a palette of at most --max-colors.
 
@@ -58,8 +59,9 @@ def first_key(meta: dict, keys) -> object:
 def find_sheet(src_dir: Path, meta: dict) -> Path:
     """Named sheet if present, else the single spritesheet*.png/.webp in the folder."""
     rel = first_key(meta, SHEET_KEYS)
-    if rel and (src_dir / str(rel)).is_file():
-        return src_dir / str(rel)
+    named = pet_spec.safe_rel(src_dir, rel)
+    if named is not None and named.is_file():
+        return named
     found = sorted(p for p in src_dir.iterdir() if p.is_file() and p.stem.startswith("spritesheet") and p.suffix.lower() in (".png", ".webp"))
     if len(found) == 1:
         return found[0]
@@ -107,6 +109,11 @@ def convert_atlas(
         tw, th = max(1, round(sw * f)), max(1, round(sh * f))
         out_w = out_h = cell
     else:
+        if max(sw, sh) > pet_spec.CELL_MAX:
+            raise ValueError(
+                f"source cells are {sw}x{sh}, over the {pet_spec.CELL_MAX}px limit; "
+                "rerun with --pixelate --cell N (16-128)"
+            )
         out_w, out_h = sw, sh
     placed: list[tuple[int, int, Image.Image]] = []
     for name in pet_spec.ORDER:
@@ -210,7 +217,11 @@ def main(argv=None) -> int:
     rep = validate_pet.validate(pkg)
     print(validate_pet.render(rep, pkg))
     if rep.ok and a.install:
-        print(f"installed to {package_pet.install(pkg)}")
+        try:
+            print(f"installed to {package_pet.install(pkg)}")
+        except OSError as e:
+            print(f"error: cannot install {pkg}: {e}", file=sys.stderr)
+            return 1
     return 0 if rep.ok else 1
 
 

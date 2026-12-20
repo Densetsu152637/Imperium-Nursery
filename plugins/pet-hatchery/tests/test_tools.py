@@ -319,6 +319,91 @@ class PackagerTests(TempDir):
         self.assertTrue((dest / "strips" / "idle.png").is_file())
 
 
+class UntrustedPackageTests(ValidatorTests):
+    """pet.json comes from shared folders: paths must stay inside the package."""
+
+    def test_self_install_keeps_the_package(self):
+        base = self.tmp / "pets"
+        pet = self.make()
+        shutil.copytree(pet, base / "tiny-pet")
+        dest = package_pet.install(base / "tiny-pet", base)
+        self.assertEqual(dest, base / "tiny-pet")
+        self.assertTrue((dest / "pet.json").is_file())
+        self.assertTrue((dest / "strips" / "idle.png").is_file())
+
+    def test_install_replaces_atomically_and_skips_scratch_folders(self):
+        base = self.tmp / "pets"
+        pet = self.make()
+        for scratch in ("frames", "strips-src", "qa"):
+            (pet / scratch).mkdir()
+            (pet / scratch / "big.png").write_bytes(b"x")
+        old = base / "tiny-pet"
+        old.mkdir(parents=True)
+        (old / "old.txt").write_text("old")
+        dest = package_pet.install(pet, base)
+        self.assertFalse((dest / "old.txt").exists())
+        self.assertTrue((dest / "pet.json").is_file())
+        for scratch in ("frames", "strips-src", "qa"):
+            self.assertFalse((dest / scratch).exists())
+        self.assertEqual([p.name for p in base.iterdir()], ["tiny-pet"])
+
+    def test_failed_copy_keeps_the_installed_pet(self):
+        base = self.tmp / "pets"
+        pet = self.make()
+        old = base / "tiny-pet"
+        old.mkdir(parents=True)
+        (old / "pet.json").write_text("{}")
+        real = shutil.copytree
+        shutil.copytree = lambda *a, **k: (_ for _ in ()).throw(OSError("disk full"))
+        try:
+            with self.assertRaises(OSError):
+                package_pet.install(pet, base)
+        finally:
+            shutil.copytree = real
+        self.assertEqual((old / "pet.json").read_text(), "{}")
+        self.assertEqual([p.name for p in base.iterdir()], ["tiny-pet"])
+
+    def test_strips_path_outside_the_package_deletes_nothing(self):
+        victim = self.tmp / "holiday.png"
+        victim.write_bytes(b"photo")
+        for bad in ("..", "../..", str(self.tmp), "strips/../.."):
+            pet = self.make(lambda p, bad=bad: p.update(stripsPath=bad), strips=False)
+            with self.assertRaises(ValueError):
+                package_pet.cut_strips(pet)
+            self.assertTrue(victim.exists(), bad)
+            self.assertIn("strips-path-invalid", self.codes(validate_pet.validate(pet), "errors"))
+            self.assertEqual(package_pet.main([str(pet)]), 1)
+            self.assertTrue(victim.exists(), bad)
+
+    def test_absolute_or_escaping_spritesheet_path_is_rejected(self):
+        outside = self.tmp / "outside.png"
+        Image.new("RGBA", (8 * 32, 22 * 32)).save(outside)
+        for bad in (str(outside), "../outside.png"):
+            pet = self.make(lambda p, bad=bad: p.update(spritesheetPath=bad), strips=False)
+            self.assertIn("spritesheet-missing", self.codes(validate_pet.validate(pet), "errors"))
+            with self.assertRaises(ValueError):
+                package_pet.cut_strips(pet)
+
+    def test_import_ignores_a_manifest_sheet_outside_the_folder(self):
+        src = self.make_codex_dir()
+        meta = {"spritesheetPath": str(self.tmp / "secret.png")}
+        self.assertEqual(import_codex_pet.find_sheet(src, meta), src / "spritesheet.png")
+
+    def make_codex_dir(self):
+        src = self.tmp / "codex-src"
+        src.mkdir()
+        Image.new("RGBA", (8, 11)).save(src / "spritesheet.png")
+        return src
+
+    def test_durations_and_min_ms_bounds_match_the_mod(self):
+        for key, value in (("durations", 60001), ("minMs", 60001)):
+            pet = self.make(lambda p, key=key, value=value: p["animations"].update(idle={"row": 0, key: value}))
+            self.assertTrue(validate_pet.validate(pet).errors, key)
+
+    def test_strip_limit_is_what_the_mod_can_embed(self):
+        self.assertEqual(-(-pet_spec.MAX_STRIP_BYTES // 3) * 4, 131_072 - 2000)
+
+
 class SampleTests(unittest.TestCase):
     def test_look_directions_distinct(self):
         frames = make_sample_pet.build_frames()["look"]
@@ -373,6 +458,14 @@ class CodexImportTests(TempDir):
         rep = validate_pet.validate(pkg)
         self.assertEqual(rep.errors, [])
         self.assertIn("not-pixel-art", {w["code"] for w in rep.warnings})
+
+    def test_oversized_source_cells_need_pixelate(self):
+        src = self.tmp / "big-codex"
+        src.mkdir()
+        Image.new("RGBA", (8 * 192, 11 * 208)).save(src / "spritesheet.png")
+        (src / "pet.json").write_text(json.dumps({"id": "big", "spriteVersionNumber": 2, "spritesheetPath": "spritesheet.png"}))
+        with self.assertRaisesRegex(ValueError, "--pixelate"):
+            import_codex_pet.import_pet(src, self.tmp / "out")
 
     def test_pixelate_option(self):
         pkg = import_codex_pet.import_pet(self.make_codex(), self.tmp / "out", pixelate=True, cell=24, max_colors=16)

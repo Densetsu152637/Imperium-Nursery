@@ -25,7 +25,10 @@ LABEL_W = 150
 
 def load_atlas(pet_dir: Path) -> tuple[dict, Image.Image, dict]:
     pet = pet_spec.load_pet_json(pet_dir / "pet.json")
-    atlas = Image.open(pet_dir / pet.get("spritesheetPath", "spritesheet.png")).convert("RGBA")
+    sheet = pet_spec.safe_rel(pet_dir, pet.get("spritesheetPath", "spritesheet.png"))
+    if sheet is None:
+        raise ValueError("spritesheetPath must be a relative path inside the package")
+    atlas = Image.open(sheet).convert("RGBA")
     return pet, atlas, pet_spec.resolve_animations(pet)
 
 

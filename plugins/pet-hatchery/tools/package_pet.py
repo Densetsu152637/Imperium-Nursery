@@ -17,8 +17,10 @@ validation fails; nothing is installed in that case.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from PIL import Image
@@ -32,8 +34,11 @@ def cut_strips(pet_dir: Path) -> list[str]:
     """Write strips for every drawn animation; return their names."""
     pet = pet_spec.load_pet_json(pet_dir / "pet.json")
     cw, ch = pet["cell"]["width"], pet["cell"]["height"]
-    atlas = Image.open(pet_dir / pet.get("spritesheetPath", "spritesheet.png")).convert("RGBA")
-    strips_dir = pet_dir / pet.get("stripsPath", "strips")
+    sheet = pet_spec.safe_rel(pet_dir, pet.get("spritesheetPath", "spritesheet.png"))
+    strips_dir = pet_spec.safe_rel(pet_dir, pet.get("stripsPath", "strips"))
+    if sheet is None or strips_dir is None:
+        raise ValueError("spritesheetPath and stripsPath must be relative paths inside the package")
+    atlas = Image.open(sheet).convert("RGBA")
     strips_dir.mkdir(parents=True, exist_ok=True)
     for old in strips_dir.glob("*.png"):
         old.unlink()
@@ -59,13 +64,37 @@ def cut_strips(pet_dir: Path) -> list[str]:
     return written
 
 
+# Scratch folders the hatch-pet skill keeps in the package folder; never installed.
+SCRATCH = ("__pycache__", ".git", "frames", "strips-src", "qa")
+
+
 def install(pet_dir: Path, base: Path | None = None) -> Path:
+    """Copy the package to <base>/<id>, replacing an existing copy atomically.
+
+    Installing a package onto itself is a no-op. The new copy is built in a
+    sibling temp folder first, so a failed copy never loses the installed pet.
+    """
     pet = pet_spec.load_pet_json(pet_dir / "pet.json")
     dest = (base or Path.home() / ".claude" / "pets") / pet["id"]
-    if dest.exists():
-        shutil.rmtree(dest)
+    if dest.exists() and dest.resolve() == pet_dir.resolve():
+        return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(pet_dir, dest, ignore=shutil.ignore_patterns("__pycache__", ".git"))
+    tmp = Path(tempfile.mkdtemp(prefix=f".{pet['id']}.", dir=dest.parent))
+    staged = tmp / "pet"
+    backup = tmp / "old"
+    try:
+        shutil.copytree(pet_dir, staged, ignore=shutil.ignore_patterns(*SCRATCH))
+        if dest.exists():
+            print(f"replacing the installed pet at {dest}", file=sys.stderr)
+            os.replace(dest, backup)
+        try:
+            os.replace(staged, dest)
+        except OSError:
+            if backup.exists():
+                os.replace(backup, dest)
+            raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     return dest
 
 
@@ -86,7 +115,11 @@ def main(argv=None) -> int:
     if not rep.ok:
         return 1
     if a.install or a.install_dir:
-        print(f"installed to {install(a.pet_dir, a.install_dir)}")
+        try:
+            print(f"installed to {install(a.pet_dir, a.install_dir)}")
+        except OSError as e:
+            print(f"error: cannot install {a.pet_dir}: {e}", file=sys.stderr)
+            return 1
     return 0
 
 
