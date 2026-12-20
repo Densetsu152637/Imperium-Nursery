@@ -178,6 +178,9 @@ def import_pet(
     if not pet_spec.PET_ID_RE.match(pet_id):
         raise ValueError(f"invalid id {pet_id!r}")
     atlas, (cw, ch) = convert_atlas(sheet, pixelate, cell, max_colors, ROWS_BY_VERSION[version])
+    target = (out_dir / pet_id).resolve()
+    if src_dir.resolve().is_relative_to(target):
+        raise ValueError(f"refusing to import: the target {out_dir / pet_id} is, or contains, the source {src_dir}")
     # Build in a scratch folder, validate, then replace the target atomically, so an
     # existing package (or an installed pet) is never half-written.
     out_dir.mkdir(parents=True, exist_ok=True)

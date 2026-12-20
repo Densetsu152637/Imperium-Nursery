@@ -422,6 +422,22 @@ class UntrustedPackageTests(ValidatorTests):
         self.assertEqual((old / "pet.json").read_text(), "{}")
         self.assertEqual([p.name for p in out.iterdir()], ["codex-pet"])
 
+    def test_import_refuses_when_the_target_is_or_contains_the_source(self):
+        src = CodexImportTests.make_codex(self)
+        # id equal to the source folder name, out dir its parent: target == source
+        with self.assertRaises(ValueError):
+            import_codex_pet.import_pet(src, src.parent, "codex-pet")
+        # target contains the source (source nested inside <out>/<id>)
+        nested = self.tmp / "out" / "codex-pet" / "src"
+        nested.parent.mkdir(parents=True)
+        shutil.copytree(src, nested)
+        with self.assertRaises(ValueError):
+            import_codex_pet.import_pet(nested, self.tmp / "out", "codex-pet")
+        self.assertTrue((src / "spritesheet.png").is_file())
+        self.assertTrue((nested / "spritesheet.png").is_file())
+        self.assertEqual(import_codex_pet.main([str(src), "--out-dir", str(src.parent), "--id", "codex-pet"]), 1)
+        self.assertTrue((src / "spritesheet.png").is_file())
+
     def test_invalid_import_is_not_written_into_the_installed_pets_folder(self):
         fake_home = self.tmp / "home"
         pets = fake_home / ".claude" / "pets"
