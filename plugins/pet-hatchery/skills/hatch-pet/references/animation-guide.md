@@ -59,7 +59,7 @@ A subagent is dispatched. A call-out: 0 neutral; 1 raise limb or tool; 2 gesture
 A commit, merged PR or green tests. Bigger than `jumping`: 0 crouch; 1 leap with arms up; 2 confetti or sparkles; 3 apex spin or twirl; 4 spin continues; 5 landing; 6 pose with arms up; 7 settle. Falls back to `jumping`.
 
 ### confused (6 frames, once, P2, row 15)
-A permission was denied or a step was retried. 0 neutral; 1 head tilt; 2 `?` appears; 3 scratch head or shrug; 4 tilt other way; 5 settle. Gentler than `failed`. Falls back to `failed`.
+A permission was denied. 0 neutral; 1 head tilt; 2 `?` appears; 3 scratch head or shrug; 4 tilt other way; 5 settle. Gentler than `failed`. Falls back to `failed`.
 
 ### eating (6 frames, loop, 140 ms each, P4, row 16)
 Context compaction ("digesting"). A chewing loop: 0 mouth open toward a morsel or crumb; 1 bite; 2 chew; 3 chew wide; 4 chew; 5 swallow. Cheeks puff. Falls back to `working`.
@@ -77,7 +77,7 @@ The pet hides. The reverse of pop-out: 0 idle pose (same as `idle` frame 0); 1 n
 Another source needs the person while the shown source is busy. Urgent and quick: 0 `!` appears, wide eyes; 1 bounce up; 2 `!` flash; 3 bounce down. Distinct from `waiting` (faster, more intense). Falls back to `waiting`.
 
 ### petted (6 frames, once, P0, row 21)
-The person clicked or patted the pet. Happy and immediate: 0 neutral; 1 squish down, eyes closed in pleasure; 2 hearts or sparkles; 3 wiggle; 4 wiggle other way; 5 relax. P0 is top priority, so it must read instantly. Falls back to `waving`.
+The person patted the pet. Happy and immediate: 0 neutral; 1 squish down, eyes closed in pleasure; 2 hearts or sparkles; 3 wiggle; 4 wiggle other way; 5 relax. P0 is top priority, so it must read instantly. Falls back to `waving`.
 
 ## Custom animations
 
