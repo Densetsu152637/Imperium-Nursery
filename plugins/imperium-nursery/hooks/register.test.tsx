@@ -364,6 +364,14 @@ test('/pet use: an installed pet is chosen and remembered; an unknown one is ref
   expect((await run($, 'use')).text).toContain('Usage')
 })
 
+test('the hint for a pet that cannot load names the configured pets folder', { options: { pet: 'other', petsDir: '/elsewhere' } }, async ($, on) => {
+  world(on)
+  await start($)
+  const ui = await draw($)
+  expect(await ui.find({ type: 'Text', text: /Put a pet package in \/elsewhere\/<id>\// })).toBeDefined()
+  await ui.unmount()
+})
+
 test('the pet is chosen from the store on a later session', { options: { pet: 'other' } }, async ($, on) => {
   const w = world(on, { stored: { pet: 'tiny' } })
   await start($)

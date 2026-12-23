@@ -111,22 +111,22 @@ Priority: P0 highest. Full table (frame counts, durations, fallbacks) in the [fo
 
 | Name | Priority | Trigger |
 | --- | --- | --- |
-| `petted` | P0 | You pat or click the pet. |
+| `petted` | P0 | You press the pat button or run `/pet pat`. |
 | `waiting` | P1 | Something is blocked on you (permission, question). |
 | `alert` | P1 | Another source (a subagent) needs you while the shown one is busy. |
 | `failed` | P2 | A tool failed or a turn errored. |
-| `confused` | P2 | A permission was denied or a step was retried. |
+| `confused` | P2 | A permission was denied. |
 | `jumping` | P3 | A turn finished cleanly. |
 | `celebrating` | P3 | A commit, merged PR or passing tests. |
 | `working` | P4 | A turn or subagent is running. |
 | `review` | P4 | Inspecting finished output, or a reviewer subagent runs. |
 | `summoning` | P4 | A subagent is dispatched. |
 | `eating` | P4 | Context compaction. |
-| `waving` | P5 | A session starts or you return. |
+| `waving` | P5 | A session starts. |
 | `waking` | P5 | Plays first when anything happens while asleep. |
 | `pop-out`, `duck-in` | P5 | The pet appears or hides. |
 | `idle` | P6 | Default. |
-| `walk-right`, `walk-left` | P6 | Idle wandering. |
+| `walk-right`, `walk-left` | P6 | Reserved: the Claude Code mod does not play them yet. |
 | `look` | P6 | A glance toward the source of an event (16 directions). |
 | `sleeping` | P6 | Idle past the sleep threshold. |
 | `fidget` | P6 | Random idle variety every 20-60 s. |
