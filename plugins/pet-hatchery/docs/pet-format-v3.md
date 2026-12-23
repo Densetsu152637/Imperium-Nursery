@@ -101,8 +101,8 @@ Reduced motion (`prefers-reduced-motion: reduce`): show each animation's first f
 ### What each animation is for
 
 - `idle`: calm breathing/blinking; the default.
-- `walk-right`, `walk-left`: locomotion; idle wandering now, travel during pop-out later. Mirror only when the art is symmetric.
-- `waving`: a session starts or the person returns.
+- `walk-right`, `walk-left`: locomotion; reserved, not yet played by the Claude Code mod (travel during pop-out later). Mirror only when the art is symmetric.
+- `waving`: a session starts.
 - `jumping`: a turn finished cleanly.
 - `failed`: a tool failed or a turn errored.
 - `waiting`: something is blocked on the person (permission prompt, question).
@@ -113,12 +113,12 @@ Reduced motion (`prefers-reduced-motion: reduce`): show each animation's first f
 - `waking`: plays first whenever anything above P6 happens while asleep.
 - `summoning`: a subagent is dispatched.
 - `celebrating`: a commit, a merged PR, or a passing test run.
-- `confused`: a permission was denied or a step was retried.
+- `confused`: a permission was denied.
 - `eating`: context compaction ("digesting").
 - `fidget`: random idle variety (stretch, yawn, scratch), every 20-60 s while idle.
 - `pop-out`, `duck-in`: the pet appears or hides.
 - `alert`: another source needs the person while the shown source is busy.
-- `petted`: the person clicked or patted the pet.
+- `petted`: the person patted the pet.
 
 ## Behaviour priorities
 
@@ -128,7 +128,7 @@ A **source** is anything that produces pet events: the main conversation, each r
 
 1. **Loops are states, one-shots are reactions.** Each source holds at most one active loop. The shown loop is the highest-priority loop across all sources; on a tie the most recently started wins.
 2. **A one-shot interrupts only a loop of equal or lower priority** (numerically greater or equal P), then the winning loop resumes. A one-shot of lower priority than the shown loop is dropped, not queued.
-3. **Coalescing.** One-shots arriving within 1500 ms of each other are merged: the highest-priority one plays once (five subagents finishing play one `celebrating`).
+3. **Coalescing.** One-shots arriving within 1500 ms of each other are merged: the highest-priority one plays once (five subagents finishing play one `jumping`).
 4. **No flicker.** An animation stays at least its `minMs` before an animation of the same or lower priority replaces it. P5 transitions always finish unless a P0 or P1 event arrives.
 5. **Waking first.** While `sleeping` is shown, any event above P6 plays `waking` before its own animation.
 6. **Glance.** When the shown animation changes because of a source other than the one shown before, the pet may play `look` toward that source for one `minMs` first. In single-chat mode the main conversation is direction 180 (down, toward the transcript); subagents take directions spread over the lower half.

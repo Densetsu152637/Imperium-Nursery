@@ -496,10 +496,13 @@ async function onRender($: PaneRender[0], e: PaneRender[1]) {
   const pat = <Button key="pat" label="pat" plain onPress={() => void act($, { type: 'shot', name: 'petted', source: 'main' })} />
 
   if (view.kind === 'missing') {
+    const root = await petsRoot($)
     return (
       <Box flexDirection="column">
         <Text dimColor>{view.reason}</Text>
-        <Text dimColor>Put a pet package in ~/.claude/pets/&lt;id&gt;/ and run /pet use &lt;id&gt;.</Text>
+        <Text dimColor>
+          {root ? `Put a pet package in ${root}/<id>/ and run /pet use <id>.` : 'Set the petsDir option to your pets folder, then run /pet use <id>.'}
+        </Text>
       </Box>
     )
   }
