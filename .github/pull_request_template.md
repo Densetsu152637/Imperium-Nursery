@@ -11,7 +11,7 @@ Fixes #
 ## Kind
 
 <!-- Tick one box and delete the other. Release-train policy:
-Node PR into the current release/<version> train: before merge into the train, the fast checks must be green (the Python unit tests and the pet validator, see Validation); CI may run more.
+Node PR into the current release/<version> train: before merge into the train, the fast checks must be green (the Python unit tests and the pet validator, see Validation).
 Train PR into main: the full suite must be green on the train head (see Validation). -->
 
 - [ ] Node PR into the current `release/<version>` train
@@ -24,7 +24,8 @@ Train PR into main: the full suite must be green on the train head (see Validati
 ## Validation
 
 <!-- Release-train policy.
-Node PR into the current release/<version> train: before merge into the train, the fast checks must be green. In this repository they are `python -m unittest discover -s plugins/pet-hatchery/tests` and `python plugins/pet-hatchery/tools/validate_pet.py pets/pixel-clawd`; CI may run more.
+Hosted CI does not run on a node PR into a `release/<version>` train or on a branch push; it runs on the train PR, or a PR straight to `main`.
+Node PR into the current release/<version> train: before merge into the train, the fast checks must be green, run locally. In this repository they are `python -m unittest discover -s plugins/pet-hatchery/tests` and `python plugins/pet-hatchery/tools/validate_pet.py pets/pixel-clawd`.
 Train PR into main: the full suite must be green on the train head. In this repository it is the two fast checks above plus the TypeScript tests in `plugins/imperium-nursery/hooks/*.test.ts` (run by hand; no test runner is pinned in this repository).
 List each check that ran and its result. -->
 
