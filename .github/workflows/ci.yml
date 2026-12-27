@@ -1,13 +1,14 @@
-# Fast checks for the release train. Validates each plugin, runs the imperium-nursery
-# hook tests through the Claude Code CLI, and runs the pet-hatchery Python tests and
+# Checks for a complete release train, or a pull request straight to main.
+# Validates each plugin, runs the imperium-nursery hook tests through the Claude Code CLI, and runs the pet-hatchery Python tests and
 # the pet validator. No step calls a model API and no secret is given to the job.
 # CLAUDE_CODE_VERSION is pinned to an exact release; PYTHON_VERSION and PILLOW_VERSION
 # are pinned the same way.
 name: CI
 on:
   pull_request:
-  push:
-    branches: [main, 'release/**']
+    # 'edited' covers a pull request retargeted from a release branch to another base.
+    types: [opened, synchronize, reopened, edited]
+    branches-ignore: ['release/**']
 permissions:
   contents: read
 concurrency:
