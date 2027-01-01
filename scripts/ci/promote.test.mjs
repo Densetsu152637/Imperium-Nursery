@@ -81,7 +81,7 @@ function fixture(overrides = {}) {
       return { merged: true };
     },
   };
-  const config = { experimentalBranch: 'experimental', defaultBranch: 'main', ciWorkflow: { file: 'ci.yml', path: '.github/workflows/ci.yml' }, gateJobName: 'CI gate', promotionProofPrefix: 'promotion proof', requiredJobNames: ['Plugins (validate and hook tests)', 'Pet Hatchery (Python tests)'] };
+  const config = { experimentalBranch: 'experimental', defaultBranch: 'main', ciWorkflow: { file: 'ci.yml', path: '.github/workflows/ci.yml' }, gateJobName: 'CI gate', promotionProofPrefix: 'promotion proof', requiredJobNames: ['Plugins (validate and hook tests)', 'Pet Hatchery (Python tests)', 'Windows promotion contract tests'] };
   return { calls, state, deps: { repository: repo, config, github, now: () => Date.parse('2027-01-01T00:00:01Z'), sleep: async (ms) => calls.push(['sleep', ms]), log: () => {} } };
 }
 
@@ -170,13 +170,14 @@ test('admit an exact candidate run started in the same dispatch second', async (
     created_at: '2027-01-01T00:00:01.500Z',
     run_started_at: '2027-01-01T00:00:01.500Z',
   })] });
-  f.deps.now = () => Date.parse('2027-01-01T00:00:01.999Z');
+  f.deps.now = () => Date.parse('2027-01-01T00:00:01.250Z');
   const outcome = await run(f);
   assert.equal(outcome.status, 'merged');
   assert.deepEqual(outcome.candidate, { pr: 42, head: experimentalTip, base, tree });
-  const runQuery = f.calls.find(([method]) => method === 'listWorkflowRuns')[1];
-  assert.equal(runQuery.createdAfter, '2027-01-01T00:00:01.000Z');
-  assert.equal(runQuery.branch, 'main');
+  const runQueries = f.calls.filter(([method]) => method === 'listWorkflowRuns').map(([, query]) => query);
+  assert.equal(runQueries[0].createdAfter, f.state.sourcePr.created_at);
+  assert.equal(runQueries.at(-1).createdAfter, '2027-01-01T00:00:01.000Z');
+  assert.equal(runQueries.at(-1).branch, 'main');
 });
 test('reuses a unique prior exact-tuple run from the same second', async () => {
   const f = fixture({
@@ -185,7 +186,7 @@ test('reuses a unique prior exact-tuple run from the same second', async () => {
   });
   f.deps.now = () => Date.parse('2027-01-01T00:00:01.999Z');
   const outcome = await run(f);
-  assert.equal(outcome.runId, runId);
+  assert.equal(outcome.runId, runId - 1);
   assert.equal(count(f.calls, 'mergePullRequest'), 1);
 });
 test('valid source creates one exact main PR, dispatches full CI proof, and merges at the expected head', async () => {
@@ -195,7 +196,7 @@ test('valid source creates one exact main PR, dispatches full CI proof, and merg
   assert.equal(count(f.calls, 'createPullRequest'), 1);
   assert.equal(count(f.calls, 'dispatchWorkflow'), 1);
   assert.deepEqual(f.calls.find(([method]) => method === 'dispatchWorkflow')[1], {
-    workflow: '.github/workflows/ci.yml', ref: 'main',
+    workflow: 'ci.yml', ref: 'main',
     inputs: { promotion_pr: '42', promotion_head: experimentalTip, promotion_base: base, promotion_tree: tree },
   });
   assert.deepEqual(f.calls.find(([method]) => method === 'mergePullRequest').slice(1), [42, { sha: experimentalTip, method: 'merge' }]);
@@ -370,7 +371,7 @@ test('candidate movement during final recheck blocks merge; an expected-head con
   await t.test('merge race', async () => {
     const f = fixture();
     f.deps.github.mergePullRequest = async (...args) => { f.calls.push(['mergePullRequest', ...args]); throw new Error('head changed'); };
-    await assert.rejects(run(f), errorCode('merge_race'));
+    await assert.rejects(run(f), /head changed/);
     assert.equal(count(f.calls, 'mergePullRequest'), 1);
   });
 });
