@@ -1,0 +1,245 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { runPromotion, validateTrustedMainExecution } from './promote.mjs';
+
+const repo = 'Densetsu152637/Imperium-Nursery';
+const head = '1111111111111111111111111111111111111111';
+const base = '2222222222222222222222222222222222222222';
+const merge = '3333333333333333333333333333333333333333';
+const tree = '4444444444444444444444444444444444444444';
+const experimentalTip = '5555555555555555555555555555555555555555';
+const runId = 73;
+
+const sourcePr = (overrides = {}) => ({
+  number: 17, state: 'closed', merged: true, merged_at: '2027-01-01T00:00:00Z',
+  merge_commit_sha: experimentalTip,
+  head: { ref: 'feature/topic', sha: head, repo: { full_name: repo } },
+  base: { ref: 'experimental', sha: base, repo: { full_name: repo } },
+  ...overrides,
+});
+const event = (pullRequest = sourcePr()) => ({
+  eventName: 'pull_request', action: 'closed', repository: { full_name: repo, fork: false },
+  pull_request: pullRequest,
+});
+
+const pr = (overrides = {}) => ({
+  number: 42, state: 'open', draft: false, merged: false, mergeable: true,
+  head: { ref: 'experimental', sha: experimentalTip, repo: { full_name: repo } },
+  base: { ref: 'main', sha: base, repo: { full_name: repo } }, merge_commit_sha: merge,
+  ...overrides,
+});
+
+const proofName = () => `promotion proof pr=42 head=${experimentalTip} base=${base} tree=${tree}`;
+const successfulJobs = () => [proofName(), 'CI gate', 'Plugins (validate and hook tests)', 'Pet Hatchery (Python tests)'].map((name) => ({
+  name, status: 'completed', conclusion: 'success',
+  ...(name.startsWith('promotion proof') ? { check_run_url: 'check-proof-1' } : {}),
+}));
+const dispatchRun = (overrides = {}) => ({
+  id: runId, head_sha: experimentalTip, event: 'workflow_dispatch', branch: 'experimental',
+  created_at: '2027-01-01T00:00:02Z', run_started_at: '2027-01-01T00:00:02Z',
+  status: 'completed', conclusion: 'success', path: '.github/workflows/ci.yml', run_attempt: 1,
+  ...overrides,
+});
+
+function fixture(overrides = {}) {
+  const calls = [];
+  const state = {
+    repository: { full_name: repo, fork: false },
+    branchMain: { name: 'main', sha: base },
+    branchExperimental: { name: 'experimental', sha: experimentalTip },
+    prs: [pr()], currentPr: pr(), sourcePr: sourcePr(), runs: [dispatchRun()], jobs: successfulJobs(),
+    ...overrides,
+  };
+  const github = {
+    async getBranchHeads() { calls.push(['getBranchHeads']); return { main: state.branchMain.sha, experimental: state.branchExperimental.sha }; },
+    async listOpenPullRequests(...args) { calls.push(['listOpenPullRequests', ...args]); return state.prs; },
+    async getPullRequest(...args) {
+      calls.push(['getPullRequest', ...args]);
+      return args[0] === state.sourcePr.number ? state.sourcePr : state.currentPr;
+    },
+    async getCommit(...args) { calls.push(['getCommit', ...args]); return { sha: args[0], tree: { sha: tree } }; },
+    async createPullRequest(...args) {
+      calls.push(['createPullRequest', ...args]);
+      state.prs = [state.currentPr];
+      return state.currentPr;
+    },
+    async dispatchWorkflow(...args) { calls.push(['dispatchWorkflow', ...args]); return { status: 'dispatched' }; },
+    async listWorkflowRuns(...args) { calls.push(['listWorkflowRuns', ...args]); return state.runs; },
+    async getWorkflowRun(id) { calls.push(['getWorkflowRun', id]); return state.runs.filter((run) => run.id === id).sort((a, b) => b.run_attempt - a.run_attempt)[0]; },
+    async getWorkflowRunJobs(...args) { calls.push(['getWorkflowRunJobs', ...args]); return state.jobs; },
+    async getCheckRun(...args) {
+      calls.push(['getCheckRun', ...args]);
+      return { name: proofName(), status: 'completed', conclusion: 'success' };
+    },
+    async mergePullRequest(...args) {
+      calls.push(['mergePullRequest', ...args]);
+      state.prs = [];
+      state.branchMain = { name: 'main', sha: experimentalTip };
+      return { merged: true };
+    },
+  };
+  const config = { experimentalBranch: 'experimental', defaultBranch: 'main', ciWorkflow: { file: 'ci.yml', path: '.github/workflows/ci.yml' }, gateJobName: 'CI gate', promotionProofPrefix: 'promotion proof', requiredJobNames: ['Plugins (validate and hook tests)', 'Pet Hatchery (Python tests)'] };
+  return { calls, state, deps: { repository: repo, config, github, now: () => Date.parse('2027-01-01T00:00:01Z'), sleep: async (ms) => calls.push(['sleep', ms]), log: () => {} } };
+}
+
+const run = (f, input = undefined) => runPromotion(input ?? event(f.state.sourcePr), f.deps);
+const errorCode = (code) => (error) => error?.code === code;
+const count = (calls, name) => calls.filter(([method]) => method === name).length;
+
+test('promotion writer is bound to the trusted main helper', async (t) => {
+  validateTrustedMainExecution({ ref: 'refs/heads/main', helperPath: '/workspace/trusted/scripts/ci/promote.mjs', helperExists: true });
+  await t.test('experimental ref is rejected', () => assert.throws(() => validateTrustedMainExecution({ ref: 'refs/heads/experimental', helperPath: '/workspace/trusted/scripts/ci/promote.mjs', helperExists: true }), errorCode('untrusted_helper')));
+  await t.test('missing main helper fails closed', () => assert.throws(() => validateTrustedMainExecution({ ref: 'refs/heads/main', helperPath: '/workspace/trusted/scripts/ci/promote.mjs', helperExists: false }), errorCode('trusted_helper_missing')));
+});
+test('valid source creates one exact main PR, dispatches full CI proof, and merges at the expected head', async () => {
+  const f = fixture({ prs: [] });
+  await run(f);
+  assert.equal(count(f.calls, 'createPullRequest'), 1);
+  assert.equal(count(f.calls, 'dispatchWorkflow'), 1);
+  assert.deepEqual(f.calls.find(([method]) => method === 'dispatchWorkflow')[1], {
+    workflow: '.github/workflows/ci.yml', ref: 'experimental',
+    inputs: { promotion_pr: '42', promotion_head: experimentalTip, promotion_base: base, promotion_tree: tree },
+  });
+  assert.deepEqual(f.calls.find(([method]) => method === 'mergePullRequest').slice(1), [42, { sha: experimentalTip, method: 'merge' }]);
+});
+
+test('no-change and an existing promotion are idempotent', async (t) => {
+  await t.test('no change does not open, dispatch, or merge', async () => {
+    const f = fixture({ branchMain: { name: 'main', sha: experimentalTip }, prs: [] });
+    assert.deepEqual(await run(f), { status: 'no_change', pr: null, runId: null, mergeSha: null });
+    assert.equal(count(f.calls, 'createPullRequest'), 0);
+    assert.equal(count(f.calls, 'dispatchWorkflow'), 0);
+    assert.equal(count(f.calls, 'mergePullRequest'), 0);
+  });
+  await t.test('existing promotion is reused', async () => {
+    const f = fixture();
+    await run(f);
+    assert.equal(count(f.calls, 'createPullRequest'), 0);
+    assert.equal(count(f.calls, 'dispatchWorkflow'), 1);
+    assert.equal(count(f.calls, 'mergePullRequest'), 1);
+  });
+  await t.test('replaying the same merged source event does not create a second promotion', async () => {
+    const f = fixture({ prs: [] });
+    await run(f);
+    await run(f);
+    assert.equal(count(f.calls, 'createPullRequest'), 1);
+    assert.equal(count(f.calls, 'dispatchWorkflow'), 1);
+    assert.equal(count(f.calls, 'mergePullRequest'), 1);
+  });
+});
+
+test('rejects wrong trigger identity before any API effects', async (t) => {
+  const variants = [
+    ['wrong trigger', (x) => ({ ...x, eventName: 'workflow_run' }), 'invalid_event'],
+    ['wrong action', (x) => ({ ...x, action: 'opened' }), 'invalid_event'],
+    ['not merged', (x) => ({ ...x, pull_request: sourcePr({ merged: false }) }), 'not_merged'],
+    ['wrong base', (x) => ({ ...x, pull_request: sourcePr({ base: { ref: 'main', sha: base, repo: { full_name: repo } } }) }), 'not_merged'],
+    ['missing merge commit', (x) => ({ ...x, pull_request: sourcePr({ merge_commit_sha: null }) }), 'invalid_event'],
+    ['foreign source', (x) => ({ ...x, pull_request: sourcePr({ head: { ref: 'topic', sha: head, repo: { full_name: 'other/fork' } } }) }), 'foreign_repository'],
+  ];
+  for (const [name, mutate, code] of variants) await t.test(name, async () => {
+    const f = fixture();
+    await assert.rejects(run(f, mutate(event())), errorCode(code));
+    assert.equal(f.calls.length, 0);
+  });
+});
+
+test('a newer experimental head superseding the successful source run blocks PR creation', async () => {
+  const f = fixture({ branchExperimental: { name: 'experimental', sha: base } });
+  assert.equal((await run(f)).status, 'stale');
+  assert.equal(count(f.calls, 'createPullRequest'), 0);
+  assert.equal(count(f.calls, 'dispatchWorkflow'), 0);
+  assert.equal(count(f.calls, 'mergePullRequest'), 0);
+});
+
+test('the live source PR must still match the merged event identity', async () => {
+  const f = fixture({ sourcePr: sourcePr({ merge_commit_sha: base }) });
+  await assert.rejects(run(f, event()), errorCode('not_merged'));
+  assert.equal(count(f.calls, 'createPullRequest'), 0);
+  assert.equal(count(f.calls, 'dispatchWorkflow'), 0);
+  assert.equal(count(f.calls, 'mergePullRequest'), 0);
+});
+
+test('foreign, forked, wrong-base/head, draft, ambiguous, or candidate-less PRs cannot dispatch', async (t) => {
+  const cases = [
+    ['foreign source repository', { sourcePr: sourcePr({ head: { ref: 'feature/topic', sha: head, repo: { full_name: 'other/fork' } } }) }, 'foreign_repository'],
+    ['fork promotion branch', { currentPr: pr({ head: { ref: 'experimental', sha: experimentalTip, repo: { full_name: 'other/fork' } } }) }, 'fork'],
+    ['wrong base', { currentPr: pr({ base: { ref: 'release/0.2.1', sha: base, repo: { full_name: repo } } }) }, 'wrong_base'],
+    ['wrong head', { currentPr: pr({ head: { ref: 'dependency', sha: head, repo: { full_name: repo } } }) }, 'wrong_head'],
+    ['draft', { currentPr: pr({ draft: true }) }, 'draft'],
+    ['missing merge candidate', { currentPr: pr({ merge_commit_sha: null }) }, 'no_merge_candidate'],
+    ['duplicate PRs', { prs: [pr(), pr({ number: 43 })] }, 'duplicate_promotion'],
+  ];
+  for (const [name, state, code] of cases) await t.test(name, async () => {
+    const f = fixture(state);
+    await assert.rejects(run(f), errorCode(code));
+    assert.equal(count(f.calls, 'dispatchWorkflow'), 0);
+    assert.equal(count(f.calls, 'mergePullRequest'), 0);
+  });
+});
+
+test('only one exact, completed, successful CI dispatch can authorize a merge', async (t) => {
+  const cases = [
+    ['missing run', { runs: [] }, 'run_timeout'],
+    ['wrong SHA', { runs: [dispatchRun({ head_sha: base })] }, 'run_timeout'],
+    ['duplicate runs', { runs: [dispatchRun(), dispatchRun({ id: runId + 1 })] }, 'duplicate_promotion'],
+    ['failed run', { runs: [dispatchRun({ conclusion: 'failure' })] }, 'run_failed'],
+    ['pending run', { runs: [dispatchRun({ status: 'in_progress', conclusion: null })] }, 'run_timeout'],
+    ['wrong workflow path', { runs: [dispatchRun({ path: '.github/workflows/experimental.yml' })] }, 'run_timeout'],
+  ];
+  for (const [name, state, code] of cases) await t.test(name, async () => {
+    const f = fixture(state);
+    await assert.rejects(run(f), errorCode(code));
+    assert.equal(count(f.calls, 'mergePullRequest'), 0);
+  });
+});
+
+test('a successful latest proof attempt after an earlier failed proof is eligible', async () => {
+  const f = fixture({ runs: [
+    dispatchRun({ id: runId, conclusion: 'failure', run_attempt: 1 }),
+    dispatchRun({ id: runId, run_attempt: 2 }),
+  ] });
+  await run(f);
+  assert.equal(count(f.calls, 'mergePullRequest'), 1);
+});
+
+test('missing, failed, or skipped required proof, gate, and lane jobs cannot merge', async (t) => {
+  const cases = [
+    ['missing exact proof job', (jobs) => jobs.filter((job) => !job.name.startsWith('promotion proof')), 'run_timeout'],
+    ['proof for another resulting tree', (jobs) => jobs.map((job) => job.name.startsWith('promotion proof') ? { ...job, name: job.name.replace(tree, base) } : job), 'run_timeout'],
+    ['failed proof job', (jobs) => jobs.map((job) => job.name.startsWith('promotion proof') ? { ...job, conclusion: 'failure' } : job), 'proof_failed'],
+    ['missing gate', (jobs) => jobs.filter((job) => job.name !== 'CI gate'), 'proof_missing'],
+    ['failed gate', (jobs) => jobs.map((job) => job.name === 'CI gate' ? { ...job, conclusion: 'failure' } : job), 'proof_failed'],
+    ['skipped proof', (jobs) => jobs.map((job) => job.name.startsWith('promotion proof') ? { ...job, conclusion: 'skipped' } : job), 'proof_failed'],
+    ['skipped gate', (jobs) => jobs.map((job) => job.name === 'CI gate' ? { ...job, conclusion: 'skipped' } : job), 'proof_failed'],
+    ['missing plugins job', (jobs) => jobs.filter((job) => job.name !== 'Plugins (validate and hook tests)'), 'proof_missing'],
+    ['failed pet-hatchery job', (jobs) => jobs.map((job) => job.name === 'Pet Hatchery (Python tests)' ? { ...job, conclusion: 'failure' } : job), 'proof_failed'],
+    ['skipped plugins job', (jobs) => jobs.map((job) => job.name === 'Plugins (validate and hook tests)' ? { ...job, conclusion: 'skipped' } : job), 'proof_failed'],
+  ];
+  for (const [name, mutate, code] of cases) await t.test(name, async () => {
+    const f = fixture(); f.state.jobs = mutate(f.state.jobs);
+    await assert.rejects(run(f), errorCode(code));
+    assert.equal(count(f.calls, 'mergePullRequest'), 0);
+  });
+});
+
+test('candidate movement during final recheck blocks merge; an expected-head conflict is reported', async (t) => {
+  await t.test('stale live candidate', async () => {
+    const f = fixture(); let promotionReads = 0;
+    f.deps.github.getPullRequest = async (...args) => {
+      f.calls.push(['getPullRequest', ...args]);
+      if (args[0] === f.state.sourcePr.number) return f.state.sourcePr;
+      promotionReads += 1;
+      return promotionReads > 1 ? pr({ head: { ref: 'experimental', sha: base, repo: { full_name: repo } } }) : f.state.currentPr;
+    };
+    await assert.rejects(run(f), errorCode('stale_candidate'));
+    assert.equal(count(f.calls, 'mergePullRequest'), 0);
+  });
+  await t.test('merge race', async () => {
+    const f = fixture();
+    f.deps.github.mergePullRequest = async (...args) => { f.calls.push(['mergePullRequest', ...args]); throw new Error('head changed'); };
+    await assert.rejects(run(f), errorCode('merge_race'));
+    assert.equal(count(f.calls, 'mergePullRequest'), 1);
+  });
+});

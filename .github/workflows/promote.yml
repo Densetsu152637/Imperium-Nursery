@@ -1,0 +1,47 @@
+name: Promote experimental to main
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [experimental]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: experimental-main-promotion-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'experimental' &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.repository == 'Densetsu152637/Imperium-Nursery'
+    runs-on: ubuntu-latest
+    timeout-minutes: 220
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: refs/heads/main
+          path: trusted
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Validate and promote the exact main candidate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          PROMOTION_TRUSTED_MAIN_REF: refs/heads/main
+        run: test -f trusted/scripts/ci/promote.mjs && node trusted/scripts/ci/promote.mjs
