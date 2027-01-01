@@ -1,0 +1,185 @@
+name: CI
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('promotion proof pr={0} head={1} base={2} merge={3} tree={4}', inputs.promotion_pr, inputs.promotion_head, inputs.promotion_base, inputs.promotion_merge_sha, inputs.promotion_tree) || format('CI {0}', github.event_name) }}
+on:
+  pull_request:
+    # `edited` covers retargeting a release PR to main or experimental.
+    types: [opened, synchronize, reopened, edited]
+    branches-ignore: ['release/**']
+  workflow_dispatch:
+    inputs:
+      promotion_pr:
+        description: Main-target promotion pull request number
+        required: true
+        type: string
+      promotion_head:
+        description: Exact experimental head SHA
+        required: true
+        type: string
+      promotion_base:
+        description: Exact main base SHA
+        required: true
+        type: string
+      promotion_merge_sha:
+        description: Exact synthetic merge commit SHA
+        required: true
+        type: string
+      promotion_tree:
+        description: Exact synthetic merge candidate tree SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.promotion_pr || github.ref }}
+  cancel-in-progress: false
+env:
+  CLAUDE_CODE_VERSION: 2.1.308
+  PYTHON_VERSION: '3.12'
+  PILLOW_VERSION: 11.3.0
+jobs:
+  detect:
+    name: Detect promotion candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      promotion_valid: ${{ steps.validate.outputs.valid }}
+      promotion_merge_sha: ${{ steps.validate.outputs.merge_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - id: validate
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          PROMOTION_PR: ${{ inputs.promotion_pr }}
+          PROMOTION_HEAD: ${{ inputs.promotion_head }}
+          PROMOTION_BASE: ${{ inputs.promotion_base }}
+          PROMOTION_MERGE_SHA: ${{ inputs.promotion_merge_sha }}
+          PROMOTION_TREE: ${{ inputs.promotion_tree }}
+        run: node scripts/ci/validate-promotion.mjs
+
+  plugins:
+    name: Plugins (validate and hook tests)
+    needs: detect
+    if: github.event_name == 'pull_request' || needs.detect.outputs.promotion_valid == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.detect.outputs.promotion_merge_sha || github.sha }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Test promotion contract fixtures
+        run: node --test scripts/ci/promote.test.mjs
+      - name: Install the Claude Code CLI
+        run: npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+      - name: Confirm the pinned CLI version
+        run: test "$(claude --version | grep -o '[0-9][0-9.]*' | head -n 1)" = "${CLAUDE_CODE_VERSION}"
+      - name: Validate imperium-nursery
+        working-directory: plugins/imperium-nursery
+        run: claude plugin validate .
+      - name: Validate pet-hatchery
+        working-directory: plugins/pet-hatchery
+        run: claude plugin validate .
+      - name: Run the imperium-nursery hook tests
+        working-directory: plugins/imperium-nursery
+        run: claude plugin test .
+
+  pet-hatchery:
+    name: Pet Hatchery (Python tests)
+    needs: detect
+    if: github.event_name == 'pull_request' || needs.detect.outputs.promotion_valid == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.detect.outputs.promotion_merge_sha || github.sha }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install Pillow
+        run: python -m pip install "pillow==${PILLOW_VERSION}"
+      - name: Run the pet-hatchery unit tests
+        run: python -m unittest discover -v -s plugins/pet-hatchery/tests
+      - name: Validate the sample pet
+        run: python plugins/pet-hatchery/tools/validate_pet.py pets/pixel-clawd
+
+  windows-promotion-tests:
+    name: Windows promotion contract tests
+    needs: detect
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.detect.outputs.promotion_valid == 'true')
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.detect.outputs.promotion_merge_sha || github.sha }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Test promotion contract fixtures
+        run: node --test scripts/ci/promote.test.mjs
+
+  ci-gate:
+    name: CI gate
+    if: always()
+    needs: [detect, plugins, pet-hatchery, windows-promotion-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every enabled CI job
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DETECT: ${{ needs.detect.result }}
+          PROMOTION_VALID: ${{ needs.detect.outputs.promotion_valid }}
+          PLUGINS: ${{ needs.plugins.result }}
+          PET_HATCHERY: ${{ needs.pet-hatchery.result }}
+          WINDOWS_PROMOTION_TESTS: ${{ needs.windows-promotion-tests.result }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+          WORKFLOW_REF: ${{ github.ref }}
+        run: |
+          test "$DETECT" = success
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then test "$PROMOTION_VALID" = true; fi
+          test "$PLUGINS" = success
+          test "$PET_HATCHERY" = success
+          if [ "$EVENT_NAME" = pull_request ] && [ "$PR_BASE" = main ]; then test "$WINDOWS_PROMOTION_TESTS" = success; fi
+          if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$WORKFLOW_REF" = refs/heads/main ]; then test "$WINDOWS_PROMOTION_TESTS" = success; fi
+
+  promotion-proof:
+    name: ${{ format('promotion proof pr={0} head={1} base={2} merge={3} tree={4}', inputs.promotion_pr, inputs.promotion_head, inputs.promotion_base, inputs.promotion_merge_sha, inputs.promotion_tree) }}
+    if: always() && github.event_name == 'workflow_dispatch'
+    needs: [detect, plugins, pet-hatchery, windows-promotion-tests, ci-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require exact candidate and all full-suite jobs
+        env:
+          DETECT: ${{ needs.detect.result }}
+          PROMOTION_VALID: ${{ needs.detect.outputs.promotion_valid }}
+          PLUGINS: ${{ needs.plugins.result }}
+          PET_HATCHERY: ${{ needs.pet-hatchery.result }}
+          WINDOWS_PROMOTION_TESTS: ${{ needs.windows-promotion-tests.result }}
+          GATE: ${{ needs.ci-gate.result }}
+        run: |
+          test "$DETECT" = success
+          test "$PROMOTION_VALID" = true
+          test "$PLUGINS" = success
+          test "$PET_HATCHERY" = success
+          test "$WINDOWS_PROMOTION_TESTS" = success
+          test "$GATE" = success
