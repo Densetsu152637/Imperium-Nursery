@@ -33,7 +33,7 @@ const successfulJobs = () => [proofName(), 'CI gate', 'Plugins (validate and hoo
   ...(name.startsWith('promotion proof') ? { check_run_url: 'check-proof-1' } : {}),
 }));
 const dispatchRun = (overrides = {}) => ({
-  id: runId, head_sha: base, event: 'workflow_dispatch', branch: 'main',
+  id: runId, head_sha: base, event: 'workflow_dispatch', branch: 'main', head_branch: 'main',
   created_at: '2027-01-01T00:00:02Z', run_started_at: '2027-01-01T00:00:02Z',
   status: 'completed', conclusion: 'success', path: '.github/workflows/ci.yml', run_attempt: 1,
   display_title: proofName(),
