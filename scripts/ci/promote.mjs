@@ -39,43 +39,115 @@ const isCanonicalPromotionTitle = (title) => typeof title === 'string' &&
   /^promotion proof pr=[1-9][0-9]* head=[0-9a-f]{40} base=[0-9a-f]{40} tree=[0-9a-f]{40}$/.test(title)
 const result = (status, extra = {}) => ({ status, ...extra })
 
+const collectCountedPages = async (fetchPage, collectionKey, identityKey, label, errorCode) => {
+  let totalCount
+  const items = []
+  const seenIds = new Set()
+  for (let page = 1; page <= MAX_WORKFLOW_RUN_PAGES; page += 1) {
+    const response = await fetchPage(page)
+    const pageItems = response?.[collectionKey]
+    if (!response || !Number.isSafeInteger(response.total_count) || response.total_count < 0 || !Array.isArray(pageItems)) {
+      fail(errorCode, `${label} page ${page} has a malformed response.`)
+    }
+    if (totalCount === undefined) totalCount = response.total_count
+    else if (response.total_count !== totalCount) fail(errorCode, `${label} count changed during pagination.`)
+    const pageCount = Math.ceil(totalCount / WORKFLOW_RUNS_PER_PAGE)
+    if (pageCount > MAX_WORKFLOW_RUN_PAGES) fail(errorCode, `${label} listing exceeds the bounded pagination limit.`)
+    if (page > pageCount) {
+      if (pageItems.length !== 0) fail(errorCode, `${label} page ${page} contains items beyond total_count.`)
+      return items
+    }
+    const expectedLength = Math.min(WORKFLOW_RUNS_PER_PAGE, totalCount - items.length)
+    if (pageItems.length !== expectedLength) fail(errorCode, `${label} page ${page} is incomplete.`)
+    for (const item of pageItems) {
+      const id = item?.[identityKey]
+      if (!Number.isSafeInteger(id) || id < 1 || seenIds.has(id)) {
+        fail(errorCode, `${label} page ${page} has a malformed or duplicate item identity.`)
+      }
+      seenIds.add(id)
+      items.push(item)
+    }
+  }
+  fail(errorCode, `${label} pagination did not terminate within its bound.`)
+}
+
 /**
  * Collects every page from GitHub's workflow-run listing and rejects partial or unstable responses.
  * @param {(page: number) => Promise<{total_count: number, workflow_runs: Array<object>}>} fetchPage Page loader for the same filtered query.
  * @returns {Promise<Array<object>>} Complete workflow run result, in API page order.
  */
-export async function collectWorkflowRunPages(fetchPage) {
-  let totalCount
-  const runs = []
-  const seenIds = new Set()
+export const collectWorkflowRunPages = (fetchPage) =>
+  collectCountedPages(fetchPage, 'workflow_runs', 'id', 'Workflow run', 'run_listing_incomplete')
+
+export const collectWorkflowJobPages = (fetchPage) =>
+  collectCountedPages(fetchPage, 'jobs', 'id', 'Workflow job', 'job_listing_incomplete')
+
+const parseGithubLinkHeader = (header, page) => {
+  if (!header) return { hasNext: false, lastPage: null }
+  const relations = new Map()
+  for (const entry of header.split(/,\s*(?=<)/)) {
+    const match = entry.match(/^<([^>]+)>;\s*rel="([^"]+)"$/)
+    if (!match) fail('pull_request_listing_incomplete', 'Open pull-request pagination link is malformed.')
+    const target = new URL(match[1])
+    const targetPage = Number(target.searchParams.get('page') ?? '1')
+    if (!Number.isSafeInteger(targetPage) || targetPage < 1 || relations.has(match[2])) {
+      fail('pull_request_listing_incomplete', 'Open pull-request pagination link has an invalid page relation.')
+    }
+    relations.set(match[2], targetPage)
+  }
+  const nextPage = relations.get('next')
+  const lastPage = relations.get('last') ?? null
+  if (nextPage !== undefined && nextPage !== page + 1) {
+    fail('pull_request_listing_incomplete', 'Open pull-request pagination skipped a page.')
+  }
+  return { hasNext: nextPage !== undefined, lastPage }
+}
+
+export async function collectOpenPullRequestPages(fetchPage) {
+  const pullRequests = []
+  const seenNumbers = new Set()
+  let knownLastPage
   for (let page = 1; page <= MAX_WORKFLOW_RUN_PAGES; page += 1) {
     const response = await fetchPage(page)
-    if (!response || !Number.isSafeInteger(response.total_count) || response.total_count < 0 ||
-        !Array.isArray(response.workflow_runs)) {
-      fail('run_listing_incomplete', `Workflow run page ${page} has a malformed response.`)
+    if (!response || !Array.isArray(response.items) || typeof response.hasNext !== 'boolean' ||
+        (response.lastPage !== null && (!Number.isSafeInteger(response.lastPage) || response.lastPage < 1))) {
+      fail('pull_request_listing_incomplete', `Open pull-request page ${page} has a malformed response.`)
     }
-    if (totalCount === undefined) totalCount = response.total_count
-    else if (response.total_count !== totalCount) {
-      fail('run_listing_incomplete', 'Workflow run count changed during pagination.')
-    }
-    const pageCount = Math.ceil(totalCount / WORKFLOW_RUNS_PER_PAGE)
-    if (pageCount > MAX_WORKFLOW_RUN_PAGES) {
-      fail('run_listing_incomplete', 'Workflow run listing exceeds the bounded pagination limit.')
-    }
-    if (page > pageCount) return runs
-    const expectedLength = Math.min(WORKFLOW_RUNS_PER_PAGE, totalCount - runs.length)
-    if (response.workflow_runs.length !== expectedLength) {
-      fail('run_listing_incomplete', `Workflow run page ${page} is incomplete.`)
-    }
-    for (const run of response.workflow_runs) {
-      if (!run || !Number.isSafeInteger(run.id) || run.id < 1 || seenIds.has(run.id)) {
-        fail('run_listing_incomplete', `Workflow run page ${page} has a malformed or duplicate run identity.`)
+    if (response.lastPage !== null) {
+      if (response.lastPage > MAX_WORKFLOW_RUN_PAGES) {
+        fail('pull_request_listing_incomplete', 'Open pull-request listing exceeds the bounded pagination limit.')
       }
-      seenIds.add(run.id)
-      runs.push(run)
+      if (knownLastPage !== undefined && response.lastPage !== knownLastPage) {
+        fail('pull_request_listing_incomplete', 'Open pull-request page count changed during pagination.')
+      }
+      knownLastPage = response.lastPage
     }
+    if (knownLastPage !== undefined && page > knownLastPage) {
+      if (response.items.length !== 0 || response.hasNext) {
+        fail('pull_request_listing_incomplete', `Open pull-request page ${page} contains items beyond the last page.`)
+      }
+      return pullRequests
+    }
+    if (response.hasNext) {
+      if (response.items.length !== WORKFLOW_RUNS_PER_PAGE ||
+          (knownLastPage !== undefined && page >= knownLastPage)) {
+        fail('pull_request_listing_incomplete', `Open pull-request page ${page} is inconsistent with its next link.`)
+      }
+    } else if (response.items.length === WORKFLOW_RUNS_PER_PAGE && knownLastPage !== page) {
+      fail('pull_request_listing_incomplete', `Open pull-request page ${page} has no complete last-page marker.`)
+    } else if (knownLastPage !== undefined && knownLastPage !== page) {
+      fail('pull_request_listing_incomplete', 'Open pull-request pagination ended before its reported last page.')
+    }
+    for (const pullRequest of response.items) {
+      if (!Number.isSafeInteger(pullRequest?.number) || pullRequest.number < 1 || seenNumbers.has(pullRequest.number)) {
+        fail('pull_request_listing_incomplete', `Open pull-request page ${page} has a malformed or duplicate PR identity.`)
+      }
+      seenNumbers.add(pullRequest.number)
+      pullRequests.push(pullRequest)
+    }
+    if (!response.hasNext) return pullRequests
   }
-  fail('run_listing_incomplete', 'Workflow run pagination did not terminate within its bound.')
+  fail('pull_request_listing_incomplete', 'Open pull-request pagination did not terminate within its bound.')
 }
 
 const validateSourcePr = (number, pr, repository, config) => {
@@ -314,7 +386,7 @@ export async function runPromotion(sourcePrNumber, deps) {
 
 const apiClient = ({ repository, token, apiUrl, config }) => {
   const root = `${apiUrl}/repos/${repository}`
-  const request = async (path, options = {}) => {
+  const requestWithHeaders = async (path, options = {}) => {
     const response = await fetch(`${root}${path}`, {
       ...options,
       headers: {
@@ -329,8 +401,9 @@ const apiClient = ({ repository, token, apiUrl, config }) => {
       const detail = await response.text()
       throw new Error(`GitHub API ${options.method ?? 'GET'} ${path} returned ${response.status}: ${detail.slice(0, 500)}`)
     }
-    return response.status === 204 ? null : response.json()
+    return { body: response.status === 204 ? null : await response.json(), headers: response.headers }
   }
+  const request = async (path, options = {}) => (await requestWithHeaders(path, options)).body
   return {
     async getBranchHeads() {
       const [experimental, main] = await Promise.all([
@@ -342,7 +415,15 @@ const apiClient = ({ repository, token, apiUrl, config }) => {
     getCommit: (sha) => request(`/commits/${encodeURIComponent(sha)}`),
     async listOpenPullRequests({ head, base }) {
       const owner = repository.split('/')[0]
-      return request(`/pulls?state=open&head=${encodeURIComponent(`${owner}:${head}`)}&base=${encodeURIComponent(base)}&per_page=100`)
+      return collectOpenPullRequestPages(async (page) => {
+        const query = new URLSearchParams({
+          state: 'open', head: `${owner}:${head}`, base,
+          per_page: String(WORKFLOW_RUNS_PER_PAGE), page: String(page),
+        })
+        const response = await requestWithHeaders(`/pulls?${query}`)
+        const pagination = parseGithubLinkHeader(response.headers.get('link'), page)
+        return { items: response.body, ...pagination }
+      })
     },
     getPullRequest: (number) => request(`/pulls/${number}`),
     createPullRequest: (body) => request('/pulls', { method: 'POST', body: JSON.stringify(body) }),
@@ -359,8 +440,10 @@ const apiClient = ({ repository, token, apiUrl, config }) => {
       })
     },
     async getWorkflowRunJobs(id) {
-      const response = await request(`/actions/runs/${id}/jobs?per_page=100`)
-      return response.jobs ?? []
+      return collectWorkflowJobPages(async (page) => {
+        const query = new URLSearchParams({ per_page: String(WORKFLOW_RUNS_PER_PAGE), page: String(page) })
+        return request(`/actions/runs/${id}/jobs?${query}`)
+      })
     },
     getWorkflowRun: (id) => request(`/actions/runs/${id}`),
     async getCheckRun(url) {

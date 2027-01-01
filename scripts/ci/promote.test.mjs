@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { collectWorkflowRunPages, runPromotion, validateTrustedMainExecution } from './promote.mjs';
+import { collectOpenPullRequestPages, collectWorkflowJobPages, collectWorkflowRunPages, runPromotion, validateTrustedMainExecution } from './promote.mjs';
 
 const repo = 'Densetsu152637/Imperium-Nursery';
 const head = '1111111111111111111111111111111111111111';
@@ -93,6 +93,47 @@ test('workflow run pagination fails closed on incomplete pages', async () => {
     ? { total_count: 101, workflow_runs: Array.from({ length: 100 }, (_, index) => dispatchRun({ id: 1000 + index })) }
     : { total_count: 101, workflow_runs: [] };
   await assert.rejects(collectWorkflowRunPages(page), errorCode('run_listing_incomplete'));
+});
+test('workflow run pagination rejects nonempty pages beyond total_count', async () => {
+  const page = (pageNumber) => ({
+    total_count: 100,
+    workflow_runs: pageNumber === 1
+      ? Array.from({ length: 100 }, (_, index) => dispatchRun({ id: 1000 + index }))
+      : [dispatchRun({ id: 2000 })],
+  });
+  await assert.rejects(collectWorkflowRunPages(page), errorCode('run_listing_incomplete'));
+});
+test('workflow job pagination rejects inconsistent totals', async () => {
+  const page = (pageNumber) => pageNumber === 1
+    ? { total_count: 101, jobs: Array.from({ length: 100 }, (_, index) => ({ id: index + 1 })) }
+    : { total_count: 102, jobs: Array.from({ length: 2 }, (_, index) => ({ id: 101 + index })) };
+  await assert.rejects(collectWorkflowJobPages(page), errorCode('job_listing_incomplete'));
+});
+test('a duplicate open promotion PR on page two blocks promotion', async () => {
+  const pageOne = [pr(), ...Array.from({ length: 99 }, (_, index) => pr({ number: 1000 + index }))];
+  const openPullRequests = await collectOpenPullRequestPages(async (pageNumber) => pageNumber === 1
+    ? { items: pageOne, hasNext: true, lastPage: 2 }
+    : { items: [pr({ number: 43 })], hasNext: false, lastPage: 2 });
+  const f = fixture({ prs: openPullRequests });
+  await assert.rejects(run(f), errorCode('duplicate_promotion'));
+  assert.equal(count(f.calls, 'dispatchWorkflow'), 0);
+  assert.equal(count(f.calls, 'mergePullRequest'), 0);
+});
+test('a required workflow job on page two participates in proof validation', async () => {
+  const firstPage = [
+    { ...successfulJobs()[0], id: 1 },
+    { ...successfulJobs()[1], id: 2 },
+    { ...successfulJobs()[2], id: 3 },
+    ...Array.from({ length: 97 }, (_, index) => ({ id: 4 + index, name: `Optional job ${index}`, status: 'completed', conclusion: 'success' })),
+  ];
+  const secondPage = [{ ...successfulJobs()[3], id: 101 }];
+  const jobs = await collectWorkflowJobPages(async (pageNumber) => pageNumber === 1
+    ? { total_count: 101, jobs: firstPage }
+    : { total_count: 101, jobs: secondPage });
+  const f = fixture({ jobs });
+  const outcome = await run(f);
+  assert.equal(outcome.status, 'merged');
+  assert.equal(count(f.calls, 'mergePullRequest'), 1);
 });
 test('a second exact-tuple run on page two blocks promotion', async () => {
   const irrelevantRuns = Array.from({ length: 99 }, (_, index) => dispatchRun({
