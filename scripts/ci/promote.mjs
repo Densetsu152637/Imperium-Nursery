@@ -6,6 +6,8 @@ const MAX_PR_PREPARE_ATTEMPTS = 6
 const PR_PREPARE_DELAY_MS = 5_000
 const MAX_CI_POLL_ATTEMPTS = 180
 const CI_POLL_DELAY_MS = 60_000
+const WORKFLOW_RUNS_PER_PAGE = 100
+const MAX_WORKFLOW_RUN_PAGES = 1_000
 
 /**
  * Verifies that the privileged promotion entry point came from the trusted main checkout.
@@ -36,6 +38,45 @@ const isWorkflowPath = (path, expected, branch) => path === expected || path ===
 const isCanonicalPromotionTitle = (title) => typeof title === 'string' &&
   /^promotion proof pr=[1-9][0-9]* head=[0-9a-f]{40} base=[0-9a-f]{40} tree=[0-9a-f]{40}$/.test(title)
 const result = (status, extra = {}) => ({ status, ...extra })
+
+/**
+ * Collects every page from GitHub's workflow-run listing and rejects partial or unstable responses.
+ * @param {(page: number) => Promise<{total_count: number, workflow_runs: Array<object>}>} fetchPage Page loader for the same filtered query.
+ * @returns {Promise<Array<object>>} Complete workflow run result, in API page order.
+ */
+export async function collectWorkflowRunPages(fetchPage) {
+  let totalCount
+  const runs = []
+  const seenIds = new Set()
+  for (let page = 1; page <= MAX_WORKFLOW_RUN_PAGES; page += 1) {
+    const response = await fetchPage(page)
+    if (!response || !Number.isSafeInteger(response.total_count) || response.total_count < 0 ||
+        !Array.isArray(response.workflow_runs)) {
+      fail('run_listing_incomplete', `Workflow run page ${page} has a malformed response.`)
+    }
+    if (totalCount === undefined) totalCount = response.total_count
+    else if (response.total_count !== totalCount) {
+      fail('run_listing_incomplete', 'Workflow run count changed during pagination.')
+    }
+    const pageCount = Math.ceil(totalCount / WORKFLOW_RUNS_PER_PAGE)
+    if (pageCount > MAX_WORKFLOW_RUN_PAGES) {
+      fail('run_listing_incomplete', 'Workflow run listing exceeds the bounded pagination limit.')
+    }
+    if (page > pageCount) return runs
+    const expectedLength = Math.min(WORKFLOW_RUNS_PER_PAGE, totalCount - runs.length)
+    if (response.workflow_runs.length !== expectedLength) {
+      fail('run_listing_incomplete', `Workflow run page ${page} is incomplete.`)
+    }
+    for (const run of response.workflow_runs) {
+      if (!run || !Number.isSafeInteger(run.id) || run.id < 1 || seenIds.has(run.id)) {
+        fail('run_listing_incomplete', `Workflow run page ${page} has a malformed or duplicate run identity.`)
+      }
+      seenIds.add(run.id)
+      runs.push(run)
+    }
+  }
+  fail('run_listing_incomplete', 'Workflow run pagination did not terminate within its bound.')
+}
 
 const validateSourcePr = (number, pr, repository, config) => {
   if (!Number.isSafeInteger(number) || number < 1) {
@@ -309,9 +350,13 @@ const apiClient = ({ repository, token, apiUrl, config }) => {
       method: 'POST', body: JSON.stringify({ ref, inputs }),
     }),
     async listWorkflowRuns({ workflow, event, branch, createdAfter }) {
-      const query = new URLSearchParams({ event, branch, created: `>=${createdAfter}`, per_page: '100' })
-      const response = await request(`/actions/workflows/${workflow}/runs?${query}`)
-      return response.workflow_runs ?? []
+      return collectWorkflowRunPages(async (page) => {
+        const query = new URLSearchParams({
+          event, branch, created: `>=${createdAfter}`,
+          per_page: String(WORKFLOW_RUNS_PER_PAGE), page: String(page),
+        })
+        return request(`/actions/workflows/${workflow}/runs?${query}`)
+      })
     },
     async getWorkflowRunJobs(id) {
       const response = await request(`/actions/runs/${id}/jobs?per_page=100`)

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { runPromotion, validateTrustedMainExecution } from './promote.mjs';
+import { collectWorkflowRunPages, runPromotion, validateTrustedMainExecution } from './promote.mjs';
 
 const repo = 'Densetsu152637/Imperium-Nursery';
 const head = '1111111111111111111111111111111111111111';
@@ -44,7 +44,7 @@ function fixture(overrides = {}) {
     repository: { full_name: repo, fork: false },
     branchMain: { name: 'main', sha: base },
     branchExperimental: { name: 'experimental', sha: experimentalTip },
-    prs: [pr()], currentPr: pr(), sourcePr: sourcePr(), runs: [dispatchRun()], preexistingRuns: [], dispatched: false, jobs: successfulJobs(),
+    prs: [pr()], currentPr: pr(), sourcePr: sourcePr(), runs: [dispatchRun()], preexistingRuns: [], dispatched: false, jobs: successfulJobs(), jobsByRun: {},
     ...overrides,
   };
   const github = {
@@ -63,7 +63,7 @@ function fixture(overrides = {}) {
     async dispatchWorkflow(...args) { calls.push(['dispatchWorkflow', ...args]); state.dispatched = true; return { status: 'dispatched' }; },
     async listWorkflowRuns(...args) { calls.push(['listWorkflowRuns', ...args]); return state.dispatched ? state.runs : state.preexistingRuns; },
     async getWorkflowRun(id) { calls.push(['getWorkflowRun', id]); return (state.dispatched ? state.runs : state.preexistingRuns).filter((run) => run.id === id).sort((a, b) => b.run_attempt - a.run_attempt)[0]; },
-    async getWorkflowRunJobs(...args) { calls.push(['getWorkflowRunJobs', ...args]); return state.jobs; },
+    async getWorkflowRunJobs(...args) { calls.push(['getWorkflowRunJobs', ...args]); return state.jobsByRun[args[0]] ?? state.jobs; },
     async getCheckRun(...args) {
       calls.push(['getCheckRun', ...args]);
       return { name: proofName(), status: 'completed', conclusion: 'success' };
@@ -87,6 +87,31 @@ test('promotion writer is bound to the trusted main helper', async (t) => {
   validateTrustedMainExecution({ ref: 'refs/heads/main', helperPath: '/workspace/trusted/scripts/ci/promote.mjs', helperExists: true });
   await t.test('experimental ref is rejected', () => assert.throws(() => validateTrustedMainExecution({ ref: 'refs/heads/experimental', helperPath: '/workspace/trusted/scripts/ci/promote.mjs', helperExists: true }), errorCode('untrusted_helper')));
   await t.test('missing main helper fails closed', () => assert.throws(() => validateTrustedMainExecution({ ref: 'refs/heads/main', helperPath: '/workspace/trusted/scripts/ci/promote.mjs', helperExists: false }), errorCode('trusted_helper_missing')));
+});
+test('workflow run pagination fails closed on incomplete pages', async () => {
+  const page = (pageNumber) => pageNumber === 1
+    ? { total_count: 101, workflow_runs: Array.from({ length: 100 }, (_, index) => dispatchRun({ id: 1000 + index })) }
+    : { total_count: 101, workflow_runs: [] };
+  await assert.rejects(collectWorkflowRunPages(page), errorCode('run_listing_incomplete'));
+});
+test('a second exact-tuple run on page two blocks promotion', async () => {
+  const irrelevantRuns = Array.from({ length: 99 }, (_, index) => dispatchRun({
+    id: 1000 + index,
+    display_title: `promotion proof pr=${100 + index} head=${head} base=${base} tree=${tree}`,
+  }));
+  const pageRuns = await collectWorkflowRunPages(async (pageNumber) => pageNumber === 1
+    ? { total_count: 101, workflow_runs: [dispatchRun(), ...irrelevantRuns] }
+    : { total_count: 101, workflow_runs: [dispatchRun({ id: runId + 1 })] });
+  const jobsByRun = Object.fromEntries(irrelevantRuns.map((run) => [run.id, []]));
+  jobsByRun[runId] = successfulJobs();
+  jobsByRun[runId + 1] = successfulJobs();
+  const f = fixture({
+    preexistingRuns: pageRuns,
+    jobsByRun,
+  });
+  await assert.rejects(run(f), errorCode('duplicate_promotion'));
+  assert.equal(count(f.calls, 'dispatchWorkflow'), 0);
+  assert.equal(count(f.calls, 'mergePullRequest'), 0);
 });
 test('admit an exact candidate run started in the same dispatch second', async () => {
   const f = fixture({ runs: [dispatchRun({
