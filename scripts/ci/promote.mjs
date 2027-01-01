@@ -32,7 +32,7 @@ const fail = (code, message) => { throw new PromotionError(code, message) }
 const fullName = (value) => typeof value === 'string' ? value.toLowerCase() : ''
 const sameRepository = (actual, expected) => fullName(actual) === fullName(expected)
 const isSha = (value) => typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value)
-const isWorkflowPath = (path, expected) => path === expected || path?.startsWith(`${expected}@refs/heads/`)
+const isWorkflowPath = (path, expected, branch) => path === expected || path === `${expected}@refs/heads/${branch}`
 const result = (status, extra = {}) => ({ status, ...extra })
 
 const validateTrigger = (event, repository, config) => {
@@ -94,8 +94,8 @@ const requireSuccessfulJob = (jobs, name, missingCode, failedCode) => {
 }
 
 const verifyRun = async (run, inputs, expectedSourceSha, config, deps, jobs = undefined) => {
-  if (!isWorkflowPath(run.path, config.ciWorkflow.path) || run.event !== 'workflow_dispatch' ||
-      run.head_branch !== config.experimentalBranch || run.head_sha !== expectedSourceSha ||
+  if (!isWorkflowPath(run.path, config.ciWorkflow.path, config.defaultBranch) || run.event !== 'workflow_dispatch' ||
+      run.head_branch !== config.defaultBranch || run.head_sha !== expectedSourceSha ||
       !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) return { candidate: false, successful: false }
   const liveJobs = jobs ?? await deps.github.getWorkflowRunJobs(run.id)
   const expectedProof = proofJobName(inputs, config)
@@ -114,13 +114,15 @@ const verifyRun = async (run, inputs, expectedSourceSha, config, deps, jobs = un
   if (run.conclusion !== 'success') fail('run_failed', `CI workflow run ${run.id} did not complete successfully.`)
   return { candidate: true, successful: true }
 }
-const findProofRun = async (dispatchTime, inputs, expectedSourceSha, config, deps) => {
+const findProofRun = async (dispatchTime, inputs, expectedSourceSha, config, deps, priorRunIds) => {
+  // GitHub timestamps are second-granular; admit the full dispatch second, then verify the exact tuple below.
+  const admissionFloor = Math.floor(dispatchTime / 1000) * 1000
   for (let poll = 0; poll < MAX_CI_POLL_ATTEMPTS; poll += 1) {
     const runs = await deps.github.listWorkflowRuns({
       workflow: config.ciWorkflow.file,
       event: 'workflow_dispatch',
-      branch: config.experimentalBranch,
-      createdAfter: new Date(dispatchTime).toISOString(),
+      branch: config.defaultBranch,
+      createdAfter: new Date(admissionFloor).toISOString(),
     })
     const latestAttempts = new Map()
     for (const run of runs) {
@@ -129,8 +131,9 @@ const findProofRun = async (dispatchTime, inputs, expectedSourceSha, config, dep
     }
     const candidates = []
     for (const run of latestAttempts.values()) {
+      if (priorRunIds.has(run.id)) continue
       const startedAt = Date.parse(run.run_started_at ?? run.created_at ?? '')
-      if (!Number.isFinite(startedAt) || startedAt < dispatchTime) continue
+      if (!Number.isFinite(startedAt) || startedAt < admissionFloor) continue
       const verified = await verifyRun(run, inputs, expectedSourceSha, config, deps)
       if (verified.candidate) candidates.push({ run, successful: verified.successful })
     }
@@ -211,8 +214,16 @@ export async function runPromotion(event, deps) {
   if (!isSha(inputs.promotion_tree)) fail('no_merge_candidate', 'GitHub did not provide the promotion merge tree.')
 
   const dispatchTime = deps.now()
-  await deps.github.dispatchWorkflow({ workflow: config.ciWorkflow.file, ref: config.experimentalBranch, inputs })
-  const proofRun = await findProofRun(dispatchTime, inputs, current[config.experimentalBranch], config, deps)
+  const admissionFloor = Math.floor(dispatchTime / 1000) * 1000
+  const priorRuns = await deps.github.listWorkflowRuns({
+    workflow: config.ciWorkflow.file,
+    event: 'workflow_dispatch',
+    branch: config.defaultBranch,
+    createdAfter: new Date(admissionFloor).toISOString(),
+  })
+  const priorRunIds = new Set(priorRuns.map((run) => run.id))
+  await deps.github.dispatchWorkflow({ workflow: config.ciWorkflow.file, ref: config.defaultBranch, inputs })
+  const proofRun = await findProofRun(dispatchTime, inputs, inputs.promotion_base, config, deps, priorRunIds)
 
   const latestBranches = await deps.github.getBranchHeads()
   const latestPr = await getPreparedPromotionPr(firstPr.number, repository, config,
@@ -224,11 +235,16 @@ export async function runPromotion(event, deps) {
     fail('merge_race', 'A branch or merge-candidate change invalidated the successful CI proof.')
   }
   const latestProofRun = await deps.github.getWorkflowRun(proofRun.id)
-  if (!(await verifyRun(latestProofRun, inputs, current[config.experimentalBranch], config, deps)).successful) {
+  if (!(await verifyRun(latestProofRun, inputs, inputs.promotion_base, config, deps)).successful) {
     fail('proof_missing', 'The exact CI proof is no longer available on the current run attempt.')
   }
   const merge = await deps.github.mergePullRequest(firstPr.number, { sha: firstPr.head.sha, method: 'merge' })
-  return result('merged', { pr: firstPr.number, runId: proofRun.id, mergeSha: merge.sha })
+  return result('merged', {
+    pr: firstPr.number,
+    runId: proofRun.id,
+    mergeSha: merge.sha,
+    candidate: { pr: firstPr.number, head: inputs.promotion_head, base: inputs.promotion_base, tree: inputs.promotion_tree },
+  })
 }
 
 const apiClient = ({ repository, token, apiUrl, config }) => {

@@ -36,7 +36,7 @@ const successfulJobs = () => [proofName(), 'CI gate', 'Plugins (validate and hoo
   ...(name.startsWith('promotion proof') ? { check_run_url: 'check-proof-1' } : {}),
 }));
 const dispatchRun = (overrides = {}) => ({
-  id: runId, head_sha: experimentalTip, event: 'workflow_dispatch', branch: 'experimental',
+  id: runId, head_sha: base, event: 'workflow_dispatch', branch: 'main',
   created_at: '2027-01-01T00:00:02Z', run_started_at: '2027-01-01T00:00:02Z',
   status: 'completed', conclusion: 'success', path: '.github/workflows/ci.yml', run_attempt: 1,
   ...overrides,
@@ -48,7 +48,7 @@ function fixture(overrides = {}) {
     repository: { full_name: repo, fork: false },
     branchMain: { name: 'main', sha: base },
     branchExperimental: { name: 'experimental', sha: experimentalTip },
-    prs: [pr()], currentPr: pr(), sourcePr: sourcePr(), runs: [dispatchRun()], jobs: successfulJobs(),
+    prs: [pr()], currentPr: pr(), sourcePr: sourcePr(), runs: [dispatchRun()], preexistingRuns: [], dispatched: false, jobs: successfulJobs(),
     ...overrides,
   };
   const github = {
@@ -64,8 +64,8 @@ function fixture(overrides = {}) {
       state.prs = [state.currentPr];
       return state.currentPr;
     },
-    async dispatchWorkflow(...args) { calls.push(['dispatchWorkflow', ...args]); return { status: 'dispatched' }; },
-    async listWorkflowRuns(...args) { calls.push(['listWorkflowRuns', ...args]); return state.runs; },
+    async dispatchWorkflow(...args) { calls.push(['dispatchWorkflow', ...args]); state.dispatched = true; return { status: 'dispatched' }; },
+    async listWorkflowRuns(...args) { calls.push(['listWorkflowRuns', ...args]); return state.dispatched ? state.runs : state.preexistingRuns; },
     async getWorkflowRun(id) { calls.push(['getWorkflowRun', id]); return state.runs.filter((run) => run.id === id).sort((a, b) => b.run_attempt - a.run_attempt)[0]; },
     async getWorkflowRunJobs(...args) { calls.push(['getWorkflowRunJobs', ...args]); return state.jobs; },
     async getCheckRun(...args) {
@@ -92,13 +92,37 @@ test('promotion writer is bound to the trusted main helper', async (t) => {
   await t.test('experimental ref is rejected', () => assert.throws(() => validateTrustedMainExecution({ ref: 'refs/heads/experimental', helperPath: '/workspace/trusted/scripts/ci/promote.mjs', helperExists: true }), errorCode('untrusted_helper')));
   await t.test('missing main helper fails closed', () => assert.throws(() => validateTrustedMainExecution({ ref: 'refs/heads/main', helperPath: '/workspace/trusted/scripts/ci/promote.mjs', helperExists: false }), errorCode('trusted_helper_missing')));
 });
+test('admit an exact candidate run started in the same dispatch second', async () => {
+  const f = fixture({ runs: [dispatchRun({
+    created_at: '2027-01-01T00:00:01.500Z',
+    run_started_at: '2027-01-01T00:00:01.500Z',
+  })] });
+  f.deps.now = () => Date.parse('2027-01-01T00:00:01.999Z');
+  const outcome = await run(f);
+  assert.equal(outcome.status, 'merged');
+  assert.deepEqual(outcome.candidate, { pr: 42, head: experimentalTip, base, tree });
+  const runQuery = f.calls.find(([method]) => method === 'listWorkflowRuns')[1];
+  assert.equal(runQuery.createdAfter, '2027-01-01T00:00:01.000Z');
+  assert.equal(runQuery.branch, 'main');
+});
+test('excludes a prior exact-tuple run from the same dispatch second', async () => {
+  const f = fixture({
+    preexistingRuns: [dispatchRun({ id: runId - 1, created_at: '2027-01-01T00:00:01.250Z', run_started_at: '2027-01-01T00:00:01.250Z' })],
+    runs: [dispatchRun({ created_at: '2027-01-01T00:00:01.500Z', run_started_at: '2027-01-01T00:00:01.500Z' })],
+  });
+  f.deps.now = () => Date.parse('2027-01-01T00:00:01.999Z');
+  const outcome = await run(f);
+  assert.equal(outcome.runId, runId);
+  assert.equal(count(f.calls, 'mergePullRequest'), 1);
+});
 test('valid source creates one exact main PR, dispatches full CI proof, and merges at the expected head', async () => {
   const f = fixture({ prs: [] });
-  await run(f);
+  const outcome = await run(f);
+  assert.deepEqual(outcome.candidate, { pr: 42, head: experimentalTip, base, tree });
   assert.equal(count(f.calls, 'createPullRequest'), 1);
   assert.equal(count(f.calls, 'dispatchWorkflow'), 1);
   assert.deepEqual(f.calls.find(([method]) => method === 'dispatchWorkflow')[1], {
-    workflow: '.github/workflows/ci.yml', ref: 'experimental',
+    workflow: '.github/workflows/ci.yml', ref: 'main',
     inputs: { promotion_pr: '42', promotion_head: experimentalTip, promotion_base: base, promotion_tree: tree },
   });
   assert.deepEqual(f.calls.find(([method]) => method === 'mergePullRequest').slice(1), [42, { sha: experimentalTip, method: 'merge' }]);
@@ -182,11 +206,12 @@ test('foreign, forked, wrong-base/head, draft, ambiguous, or candidate-less PRs 
 test('only one exact, completed, successful CI dispatch can authorize a merge', async (t) => {
   const cases = [
     ['missing run', { runs: [] }, 'run_timeout'],
-    ['wrong SHA', { runs: [dispatchRun({ head_sha: base })] }, 'run_timeout'],
+    ['wrong SHA', { runs: [dispatchRun({ head_sha: experimentalTip })] }, 'run_timeout'],
     ['duplicate runs', { runs: [dispatchRun(), dispatchRun({ id: runId + 1 })] }, 'duplicate_promotion'],
     ['failed run', { runs: [dispatchRun({ conclusion: 'failure' })] }, 'run_failed'],
     ['pending run', { runs: [dispatchRun({ status: 'in_progress', conclusion: null })] }, 'run_timeout'],
     ['wrong workflow path', { runs: [dispatchRun({ path: '.github/workflows/experimental.yml' })] }, 'run_timeout'],
+    ['candidate branch workflow cannot prove promotion', { runs: [dispatchRun({ path: '.github/workflows/ci.yml@refs/heads/experimental' })] }, 'run_timeout'],
   ];
   for (const [name, state, code] of cases) await t.test(name, async () => {
     const f = fixture(state);
