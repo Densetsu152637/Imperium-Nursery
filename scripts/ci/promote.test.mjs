@@ -9,6 +9,8 @@ const base = '2222222222222222222222222222222222222222';
 const merge = '3333333333333333333333333333333333333333';
 const tree = '4444444444444444444444444444444444444444';
 const experimentalTip = '5555555555555555555555555555555555555555';
+const experimentalTree = '6666666666666666666666666666666666666666';
+const mainTree = '7777777777777777777777777777777777777777';
 const runId = 73;
 
 const sourcePr = (overrides = {}) => ({
@@ -26,7 +28,7 @@ const pr = (overrides = {}) => ({
 });
 
 const proofName = () => `promotion proof pr=42 head=${experimentalTip} base=${base} tree=${tree}`;
-const successfulJobs = () => [proofName(), 'CI gate', 'Plugins (validate and hook tests)', 'Pet Hatchery (Python tests)'].map((name) => ({
+const successfulJobs = () => [proofName(), 'CI gate', 'Plugins (validate and hook tests)', 'Pet Hatchery (Python tests)', 'Windows promotion contract tests'].map((name) => ({
   name, status: 'completed', conclusion: 'success',
   ...(name.startsWith('promotion proof') ? { check_run_url: 'check-proof-1' } : {}),
 }));
@@ -54,7 +56,11 @@ function fixture(overrides = {}) {
       calls.push(['getPullRequest', ...args]);
       return args[0] === state.sourcePr.number ? state.sourcePr : state.currentPr;
     },
-    async getCommit(...args) { calls.push(['getCommit', ...args]); return { sha: args[0], tree: { sha: tree } }; },
+    async getCommit(...args) {
+      calls.push(['getCommit', ...args]);
+      const commitTree = args[0] === merge ? tree : args[0] === experimentalTip ? experimentalTree : mainTree;
+      return { sha: args[0], tree: { sha: commitTree } };
+    },
     async createPullRequest(...args) {
       calls.push(['createPullRequest', ...args]);
       state.prs = [state.currentPr];
@@ -124,12 +130,15 @@ test('a required workflow job on page two participates in proof validation', asy
     { ...successfulJobs()[0], id: 1 },
     { ...successfulJobs()[1], id: 2 },
     { ...successfulJobs()[2], id: 3 },
-    ...Array.from({ length: 97 }, (_, index) => ({ id: 4 + index, name: `Optional job ${index}`, status: 'completed', conclusion: 'success' })),
+    { ...successfulJobs()[3], id: 4 },
+    ...Array.from({ length: 96 }, (_, index) => ({ id: 5 + index, name: `Optional job ${index}`, status: 'completed', conclusion: 'success' })),
   ];
-  const secondPage = [{ ...successfulJobs()[3], id: 101 }];
+  const secondPage = [{ ...successfulJobs()[4], id: 101 }];
   const jobs = await collectWorkflowJobPages(async (pageNumber) => pageNumber === 1
     ? { total_count: 101, jobs: firstPage }
-    : { total_count: 101, jobs: secondPage });
+    : pageNumber === 2
+      ? { total_count: 101, jobs: secondPage }
+      : { total_count: 101, jobs: [] });
   const f = fixture({ jobs });
   const outcome = await run(f);
   assert.equal(outcome.status, 'merged');
@@ -142,7 +151,9 @@ test('a second exact-tuple run on page two blocks promotion', async () => {
   }));
   const pageRuns = await collectWorkflowRunPages(async (pageNumber) => pageNumber === 1
     ? { total_count: 101, workflow_runs: [dispatchRun(), ...irrelevantRuns] }
-    : { total_count: 101, workflow_runs: [dispatchRun({ id: runId + 1 })] });
+    : pageNumber === 2
+      ? { total_count: 101, workflow_runs: [dispatchRun({ id: runId + 1 })] }
+      : { total_count: 101, workflow_runs: [] });
   const jobsByRun = Object.fromEntries(irrelevantRuns.map((run) => [run.id, []]));
   jobsByRun[runId] = successfulJobs();
   jobsByRun[runId + 1] = successfulJobs();
@@ -333,6 +344,9 @@ test('missing, failed, or skipped required proof, gate, and lane jobs cannot mer
     ['missing plugins job', (jobs) => jobs.filter((job) => job.name !== 'Plugins (validate and hook tests)'), 'proof_missing'],
     ['failed pet-hatchery job', (jobs) => jobs.map((job) => job.name === 'Pet Hatchery (Python tests)' ? { ...job, conclusion: 'failure' } : job), 'proof_failed'],
     ['skipped plugins job', (jobs) => jobs.map((job) => job.name === 'Plugins (validate and hook tests)' ? { ...job, conclusion: 'skipped' } : job), 'proof_failed'],
+    ['missing Windows promotion tests', (jobs) => jobs.filter((job) => job.name !== 'Windows promotion contract tests'), 'proof_missing'],
+    ['failed Windows promotion tests', (jobs) => jobs.map((job) => job.name === 'Windows promotion contract tests' ? { ...job, conclusion: 'failure' } : job), 'proof_failed'],
+    ['skipped Windows promotion tests', (jobs) => jobs.map((job) => job.name === 'Windows promotion contract tests' ? { ...job, conclusion: 'skipped' } : job), 'proof_failed'],
   ];
   for (const [name, mutate, code] of cases) await t.test(name, async () => {
     const f = fixture(); f.state.jobs = mutate(f.state.jobs);

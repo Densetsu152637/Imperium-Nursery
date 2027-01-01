@@ -476,7 +476,11 @@ async function main() {
     ciWorkflow: { file: 'ci.yml', path: '.github/workflows/ci.yml' },
     gateJobName: 'CI gate',
     promotionProofPrefix: 'promotion proof',
-    requiredJobNames: ['Plugins (validate and hook tests)', 'Pet Hatchery (Python tests)'],
+    requiredJobNames: [
+      'Plugins (validate and hook tests)',
+      'Pet Hatchery (Python tests)',
+      'Windows promotion contract tests',
+    ],
   }
   const output = await runPromotion(sourcePrNumber, {
     repository,

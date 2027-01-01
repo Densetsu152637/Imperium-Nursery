@@ -112,10 +112,29 @@ jobs:
       - name: Validate the sample pet
         run: python plugins/pet-hatchery/tools/validate_pet.py pets/pixel-clawd
 
+  windows-promotion-tests:
+    name: Windows promotion contract tests
+    needs: detect
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.detect.outputs.promotion_valid == 'true')
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.detect.outputs.promotion_merge_sha || github.sha }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Test promotion contract fixtures
+        run: node --test scripts/ci/promote.test.mjs
+
   ci-gate:
     name: CI gate
     if: always()
-    needs: [detect, plugins, pet-hatchery]
+    needs: [detect, plugins, pet-hatchery, windows-promotion-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -126,16 +145,21 @@ jobs:
           PROMOTION_VALID: ${{ needs.detect.outputs.promotion_valid }}
           PLUGINS: ${{ needs.plugins.result }}
           PET_HATCHERY: ${{ needs.pet-hatchery.result }}
+          WINDOWS_PROMOTION_TESTS: ${{ needs.windows-promotion-tests.result }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+          WORKFLOW_REF: ${{ github.ref }}
         run: |
           test "$DETECT" = success
           if [ "$EVENT_NAME" = workflow_dispatch ]; then test "$PROMOTION_VALID" = true; fi
           test "$PLUGINS" = success
           test "$PET_HATCHERY" = success
+          if [ "$EVENT_NAME" = pull_request ] && [ "$PR_BASE" = main ]; then test "$WINDOWS_PROMOTION_TESTS" = success; fi
+          if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$WORKFLOW_REF" = refs/heads/main ]; then test "$WINDOWS_PROMOTION_TESTS" = success; fi
 
   promotion-proof:
     name: ${{ format('promotion proof pr={0} head={1} base={2} tree={3}', inputs.promotion_pr, inputs.promotion_head, inputs.promotion_base, inputs.promotion_tree) }}
     if: always() && github.event_name == 'workflow_dispatch'
-    needs: [detect, plugins, pet-hatchery, ci-gate]
+    needs: [detect, plugins, pet-hatchery, windows-promotion-tests, ci-gate]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -145,10 +169,12 @@ jobs:
           PROMOTION_VALID: ${{ needs.detect.outputs.promotion_valid }}
           PLUGINS: ${{ needs.plugins.result }}
           PET_HATCHERY: ${{ needs.pet-hatchery.result }}
+          WINDOWS_PROMOTION_TESTS: ${{ needs.windows-promotion-tests.result }}
           GATE: ${{ needs.ci-gate.result }}
         run: |
           test "$DETECT" = success
           test "$PROMOTION_VALID" = true
           test "$PLUGINS" = success
           test "$PET_HATCHERY" = success
+          test "$WINDOWS_PROMOTION_TESTS" = success
           test "$GATE" = success
