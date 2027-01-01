@@ -36,7 +36,7 @@ const sameRepository = (actual, expected) => fullName(actual) === fullName(expec
 const isSha = (value) => typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value)
 const isWorkflowPath = (path, expected, branch) => path === expected || path === `${expected}@refs/heads/${branch}`
 const isCanonicalPromotionTitle = (title) => typeof title === 'string' &&
-  /^promotion proof pr=[1-9][0-9]* head=[0-9a-f]{40} base=[0-9a-f]{40} tree=[0-9a-f]{40}$/.test(title)
+  /^promotion proof pr=[1-9][0-9]* head=[0-9a-f]{40} base=[0-9a-f]{40} merge=[0-9a-f]{40} tree=[0-9a-f]{40}$/.test(title)
 const result = (status, extra = {}) => ({ status, ...extra })
 
 const collectCountedPages = async (fetchPage, collectionKey, identityKey, label, errorCode) => {
@@ -194,7 +194,7 @@ const getPreparedPromotionPr = async (number, repository, config, headSha, baseS
 }
 
 const proofJobName = (inputs, config) =>
-  `${config.promotionProofPrefix} pr=${inputs.promotion_pr} head=${inputs.promotion_head} base=${inputs.promotion_base} tree=${inputs.promotion_tree}`
+  `${config.promotionProofPrefix} pr=${inputs.promotion_pr} head=${inputs.promotion_head} base=${inputs.promotion_base} merge=${inputs.promotion_merge_sha} tree=${inputs.promotion_tree}`
 
 const requireSuccessfulJob = (jobs, name, missingCode, failedCode) => {
   const matches = jobs.filter((job) => job.name === name)
@@ -342,9 +342,12 @@ export async function runPromotion(sourcePrNumber, deps) {
     promotion_pr: String(firstPr.number),
     promotion_head: firstPr.head.sha,
     promotion_base: firstPr.base.sha,
+    promotion_merge_sha: firstPr.merge_commit_sha,
     promotion_tree: candidate.tree?.sha ?? '',
   }
-  if (!isSha(inputs.promotion_tree)) fail('no_merge_candidate', 'GitHub did not provide the promotion merge tree.')
+  if (!isSha(inputs.promotion_merge_sha) || !isSha(inputs.promotion_tree)) {
+    fail('no_merge_candidate', 'GitHub did not provide the exact promotion merge commit and tree.')
+  }
 
   const priorRuns = await deps.github.listWorkflowRuns({
     workflow: config.ciWorkflow.file,
@@ -368,7 +371,7 @@ export async function runPromotion(sourcePrNumber, deps) {
   const latestCandidate = await deps.github.getCommit(latestPr.merge_commit_sha)
   if (latestBranches[config.experimentalBranch] !== current[config.experimentalBranch] ||
       latestBranches[config.defaultBranch] !== current[config.defaultBranch] ||
-      latestPr.merge_commit_sha !== firstPr.merge_commit_sha || latestCandidate.tree?.sha !== inputs.promotion_tree) {
+      latestPr.merge_commit_sha !== inputs.promotion_merge_sha || latestCandidate.tree?.sha !== inputs.promotion_tree) {
     fail('merge_race', 'A branch or merge-candidate change invalidated the successful CI proof.')
   }
   const latestProofRun = await deps.github.getWorkflowRun(proofRun.id)
@@ -380,7 +383,13 @@ export async function runPromotion(sourcePrNumber, deps) {
     pr: firstPr.number,
     runId: proofRun.id,
     mergeSha: merge.sha,
-    candidate: { pr: firstPr.number, head: inputs.promotion_head, base: inputs.promotion_base, tree: inputs.promotion_tree },
+    candidate: {
+      pr: firstPr.number,
+      head: inputs.promotion_head,
+      base: inputs.promotion_base,
+      merge: inputs.promotion_merge_sha,
+      tree: inputs.promotion_tree,
+    },
   })
 }
 

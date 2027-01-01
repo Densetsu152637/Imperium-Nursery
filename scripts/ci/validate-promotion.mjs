@@ -10,8 +10,9 @@ async function main() {
   const number = process.env.PROMOTION_PR
   const head = process.env.PROMOTION_HEAD
   const base = process.env.PROMOTION_BASE
+  const mergeSha = process.env.PROMOTION_MERGE_SHA
   const tree = process.env.PROMOTION_TREE
-  if (!repository || !token || !/^\d+$/.test(number ?? '') || !isSha(head) || !isSha(base) || !isSha(tree)) {
+  if (!repository || !token || !/^\d+$/.test(number ?? '') || !isSha(head) || !isSha(base) || !isSha(mergeSha) || !isSha(tree)) {
     fail('Promotion inputs are missing or malformed.')
   }
   const root = `${apiUrl}/repos/${repository}`
@@ -32,16 +33,16 @@ async function main() {
       pr.base?.repo?.full_name?.toLowerCase() !== repository.toLowerCase() ||
       pr.head?.ref !== 'experimental' || pr.base?.ref !== 'main' ||
       pr.head?.sha !== head || pr.base?.sha !== base ||
-      !isSha(pr.merge_commit_sha) || pr.mergeable === false) {
+      pr.merge_commit_sha !== mergeSha || pr.mergeable === false) {
     fail('The live promotion pull request no longer matches its checked tuple.')
   }
   const [experimental, main, candidate] = await Promise.all([
-    request('/branches/experimental'), request('/branches/main'), request(`/commits/${pr.merge_commit_sha}`),
+    request('/branches/experimental'), request('/branches/main'), request(`/commits/${mergeSha}`),
   ])
   if (experimental.commit?.sha !== head || main.commit?.sha !== base || candidate.tree?.sha !== tree) {
-    fail('The live branch heads or synthetic merge candidate tree changed.')
+    fail('The live branch heads or exact synthetic merge commit/tree changed.')
   }
-  await appendFile(process.env.GITHUB_OUTPUT, `valid=true\nmerge_sha=${pr.merge_commit_sha}\n`)
+  await appendFile(process.env.GITHUB_OUTPUT, `valid=true\nmerge_sha=${mergeSha}\n`)
 }
 
 main().catch((error) => {

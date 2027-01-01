@@ -7,6 +7,7 @@ const repo = 'Densetsu152637/Imperium-Nursery';
 const head = '1111111111111111111111111111111111111111';
 const base = '2222222222222222222222222222222222222222';
 const merge = '3333333333333333333333333333333333333333';
+const alternateMerge = '8888888888888888888888888888888888888888';
 const tree = '4444444444444444444444444444444444444444';
 const experimentalTip = '5555555555555555555555555555555555555555';
 const experimentalTree = '6666666666666666666666666666666666666666';
@@ -27,7 +28,7 @@ const pr = (overrides = {}) => ({
   ...overrides,
 });
 
-const proofName = () => `promotion proof pr=42 head=${experimentalTip} base=${base} tree=${tree}`;
+const proofName = () => `promotion proof pr=42 head=${experimentalTip} base=${base} merge=${merge} tree=${tree}`;
 const successfulJobs = () => [proofName(), 'CI gate', 'Plugins (validate and hook tests)', 'Pet Hatchery (Python tests)', 'Windows promotion contract tests'].map((name) => ({
   name, status: 'completed', conclusion: 'success',
   ...(name.startsWith('promotion proof') ? { check_run_url: 'check-proof-1' } : {}),
@@ -58,7 +59,7 @@ function fixture(overrides = {}) {
     },
     async getCommit(...args) {
       calls.push(['getCommit', ...args]);
-      const commitTree = args[0] === merge ? tree : args[0] === experimentalTip ? experimentalTree : mainTree;
+      const commitTree = args[0] === merge || args[0] === alternateMerge ? tree : args[0] === experimentalTip ? experimentalTree : mainTree;
       return { sha: args[0], tree: { sha: commitTree } };
     },
     async createPullRequest(...args) {
@@ -147,7 +148,7 @@ test('a required workflow job on page two participates in proof validation', asy
 test('a second exact-tuple run on page two blocks promotion', async () => {
   const irrelevantRuns = Array.from({ length: 99 }, (_, index) => dispatchRun({
     id: 1000 + index,
-    display_title: `promotion proof pr=${100 + index} head=${head} base=${base} tree=${tree}`,
+    display_title: `promotion proof pr=${100 + index} head=${head} base=${base} merge=${merge} tree=${tree}`,
   }));
   const pageRuns = await collectWorkflowRunPages(async (pageNumber) => pageNumber === 1
     ? { total_count: 101, workflow_runs: [dispatchRun(), ...irrelevantRuns] }
@@ -173,7 +174,7 @@ test('admit an exact candidate run started in the same dispatch second', async (
   f.deps.now = () => Date.parse('2027-01-01T00:00:01.250Z');
   const outcome = await run(f);
   assert.equal(outcome.status, 'merged');
-  assert.deepEqual(outcome.candidate, { pr: 42, head: experimentalTip, base, tree });
+  assert.deepEqual(outcome.candidate, { pr: 42, head: experimentalTip, base, merge, tree });
   const runQueries = f.calls.filter(([method]) => method === 'listWorkflowRuns').map(([, query]) => query);
   assert.equal(runQueries[0].createdAfter, f.state.sourcePr.created_at);
   assert.equal(runQueries.at(-1).createdAfter, '2027-01-01T00:00:01.000Z');
@@ -192,12 +193,12 @@ test('reuses a unique prior exact-tuple run from the same second', async () => {
 test('valid source creates one exact main PR, dispatches full CI proof, and merges at the expected head', async () => {
   const f = fixture({ prs: [] });
   const outcome = await run(f);
-  assert.deepEqual(outcome.candidate, { pr: 42, head: experimentalTip, base, tree });
+  assert.deepEqual(outcome.candidate, { pr: 42, head: experimentalTip, base, merge, tree });
   assert.equal(count(f.calls, 'createPullRequest'), 1);
   assert.equal(count(f.calls, 'dispatchWorkflow'), 1);
   assert.deepEqual(f.calls.find(([method]) => method === 'dispatchWorkflow')[1], {
     workflow: 'ci.yml', ref: 'main',
-    inputs: { promotion_pr: '42', promotion_head: experimentalTip, promotion_base: base, promotion_tree: tree },
+    inputs: { promotion_pr: '42', promotion_head: experimentalTip, promotion_base: base, promotion_merge_sha: merge, promotion_tree: tree },
   });
   assert.deepEqual(f.calls.find(([method]) => method === 'mergePullRequest').slice(1), [42, { sha: experimentalTip, method: 'merge' }]);
 });
@@ -366,6 +367,17 @@ test('candidate movement during final recheck blocks merge; an expected-head con
       return promotionReads > 1 ? pr({ head: { ref: 'experimental', sha: base, repo: { full_name: repo } } }) : f.state.currentPr;
     };
     await assert.rejects(run(f), errorCode('stale_candidate'));
+    assert.equal(count(f.calls, 'mergePullRequest'), 0);
+  });
+  await t.test('same candidate tree with a different synthetic merge SHA is rejected', async () => {
+    const f = fixture(); let promotionReads = 0;
+    f.deps.github.getPullRequest = async (...args) => {
+      f.calls.push(['getPullRequest', ...args]);
+      if (args[0] === f.state.sourcePr.number) return f.state.sourcePr;
+      promotionReads += 1;
+      return promotionReads > 1 ? pr({ merge_commit_sha: alternateMerge }) : f.state.currentPr;
+    };
+    await assert.rejects(run(f), errorCode('merge_race'));
     assert.equal(count(f.calls, 'mergePullRequest'), 0);
   });
   await t.test('merge race', async () => {

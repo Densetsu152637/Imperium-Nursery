@@ -1,5 +1,5 @@
 name: CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('promotion proof pr={0} head={1} base={2} tree={3}', inputs.promotion_pr, inputs.promotion_head, inputs.promotion_base, inputs.promotion_tree) || format('CI {0}', github.event_name) }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('promotion proof pr={0} head={1} base={2} merge={3} tree={4}', inputs.promotion_pr, inputs.promotion_head, inputs.promotion_base, inputs.promotion_merge_sha, inputs.promotion_tree) || format('CI {0}', github.event_name) }}
 on:
   pull_request:
     # `edited` covers retargeting a release PR to main or experimental.
@@ -17,6 +17,10 @@ on:
         type: string
       promotion_base:
         description: Exact main base SHA
+        required: true
+        type: string
+      promotion_merge_sha:
+        description: Exact synthetic merge commit SHA
         required: true
         type: string
       promotion_tree:
@@ -58,6 +62,7 @@ jobs:
           PROMOTION_PR: ${{ inputs.promotion_pr }}
           PROMOTION_HEAD: ${{ inputs.promotion_head }}
           PROMOTION_BASE: ${{ inputs.promotion_base }}
+          PROMOTION_MERGE_SHA: ${{ inputs.promotion_merge_sha }}
           PROMOTION_TREE: ${{ inputs.promotion_tree }}
         run: node scripts/ci/validate-promotion.mjs
 
@@ -157,7 +162,7 @@ jobs:
           if [ "$EVENT_NAME" = workflow_dispatch ] && [ "$WORKFLOW_REF" = refs/heads/main ]; then test "$WINDOWS_PROMOTION_TESTS" = success; fi
 
   promotion-proof:
-    name: ${{ format('promotion proof pr={0} head={1} base={2} tree={3}', inputs.promotion_pr, inputs.promotion_head, inputs.promotion_base, inputs.promotion_tree) }}
+    name: ${{ format('promotion proof pr={0} head={1} base={2} merge={3} tree={4}', inputs.promotion_pr, inputs.promotion_head, inputs.promotion_base, inputs.promotion_merge_sha, inputs.promotion_tree) }}
     if: always() && github.event_name == 'workflow_dispatch'
     needs: [detect, plugins, pet-hatchery, windows-promotion-tests, ci-gate]
     runs-on: ubuntu-latest
