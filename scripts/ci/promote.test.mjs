@@ -12,17 +12,12 @@ const experimentalTip = '5555555555555555555555555555555555555555';
 const runId = 73;
 
 const sourcePr = (overrides = {}) => ({
-  number: 17, state: 'closed', merged: true, merged_at: '2027-01-01T00:00:00Z',
+  number: 17, state: 'closed', merged: true, merged_at: '2027-01-01T00:00:00Z', created_at: '2026-12-31T23:59:00Z',
   merge_commit_sha: experimentalTip,
   head: { ref: 'feature/topic', sha: head, repo: { full_name: repo } },
   base: { ref: 'experimental', sha: base, repo: { full_name: repo } },
   ...overrides,
 });
-const event = (pullRequest = sourcePr()) => ({
-  eventName: 'pull_request', action: 'closed', repository: { full_name: repo, fork: false },
-  pull_request: pullRequest,
-});
-
 const pr = (overrides = {}) => ({
   number: 42, state: 'open', draft: false, merged: false, mergeable: true,
   head: { ref: 'experimental', sha: experimentalTip, repo: { full_name: repo } },
@@ -39,6 +34,7 @@ const dispatchRun = (overrides = {}) => ({
   id: runId, head_sha: base, event: 'workflow_dispatch', branch: 'main',
   created_at: '2027-01-01T00:00:02Z', run_started_at: '2027-01-01T00:00:02Z',
   status: 'completed', conclusion: 'success', path: '.github/workflows/ci.yml', run_attempt: 1,
+  display_title: proofName(),
   ...overrides,
 });
 
@@ -66,7 +62,7 @@ function fixture(overrides = {}) {
     },
     async dispatchWorkflow(...args) { calls.push(['dispatchWorkflow', ...args]); state.dispatched = true; return { status: 'dispatched' }; },
     async listWorkflowRuns(...args) { calls.push(['listWorkflowRuns', ...args]); return state.dispatched ? state.runs : state.preexistingRuns; },
-    async getWorkflowRun(id) { calls.push(['getWorkflowRun', id]); return state.runs.filter((run) => run.id === id).sort((a, b) => b.run_attempt - a.run_attempt)[0]; },
+    async getWorkflowRun(id) { calls.push(['getWorkflowRun', id]); return (state.dispatched ? state.runs : state.preexistingRuns).filter((run) => run.id === id).sort((a, b) => b.run_attempt - a.run_attempt)[0]; },
     async getWorkflowRunJobs(...args) { calls.push(['getWorkflowRunJobs', ...args]); return state.jobs; },
     async getCheckRun(...args) {
       calls.push(['getCheckRun', ...args]);
@@ -83,7 +79,7 @@ function fixture(overrides = {}) {
   return { calls, state, deps: { repository: repo, config, github, now: () => Date.parse('2027-01-01T00:00:01Z'), sleep: async (ms) => calls.push(['sleep', ms]), log: () => {} } };
 }
 
-const run = (f, input = undefined) => runPromotion(input ?? event(f.state.sourcePr), f.deps);
+const run = (f, sourcePrNumber = f.state.sourcePr.number) => runPromotion(sourcePrNumber, f.deps);
 const errorCode = (code) => (error) => error?.code === code;
 const count = (calls, name) => calls.filter(([method]) => method === name).length;
 
@@ -105,7 +101,7 @@ test('admit an exact candidate run started in the same dispatch second', async (
   assert.equal(runQuery.createdAfter, '2027-01-01T00:00:01.000Z');
   assert.equal(runQuery.branch, 'main');
 });
-test('excludes a prior exact-tuple run from the same dispatch second', async () => {
+test('reuses a unique prior exact-tuple run from the same second', async () => {
   const f = fixture({
     preexistingRuns: [dispatchRun({ id: runId - 1, created_at: '2027-01-01T00:00:01.250Z', run_started_at: '2027-01-01T00:00:01.250Z' })],
     runs: [dispatchRun({ created_at: '2027-01-01T00:00:01.500Z', run_started_at: '2027-01-01T00:00:01.500Z' })],
@@ -143,7 +139,7 @@ test('no-change and an existing promotion are idempotent', async (t) => {
     assert.equal(count(f.calls, 'dispatchWorkflow'), 1);
     assert.equal(count(f.calls, 'mergePullRequest'), 1);
   });
-  await t.test('replaying the same merged source event does not create a second promotion', async () => {
+  await t.test('replaying the same source signal does not create a second promotion', async () => {
     const f = fixture({ prs: [] });
     await run(f);
     await run(f);
@@ -153,19 +149,25 @@ test('no-change and an existing promotion are idempotent', async (t) => {
   });
 });
 
-test('rejects wrong trigger identity before any API effects', async (t) => {
-  const variants = [
-    ['wrong trigger', (x) => ({ ...x, eventName: 'workflow_run' }), 'invalid_event'],
-    ['wrong action', (x) => ({ ...x, action: 'opened' }), 'invalid_event'],
-    ['not merged', (x) => ({ ...x, pull_request: sourcePr({ merged: false }) }), 'not_merged'],
-    ['wrong base', (x) => ({ ...x, pull_request: sourcePr({ base: { ref: 'main', sha: base, repo: { full_name: repo } } }) }), 'not_merged'],
-    ['missing merge commit', (x) => ({ ...x, pull_request: sourcePr({ merge_commit_sha: null }) }), 'invalid_event'],
-    ['foreign source', (x) => ({ ...x, pull_request: sourcePr({ head: { ref: 'topic', sha: head, repo: { full_name: 'other/fork' } } }) }), 'foreign_repository'],
+test('rejects forged signals and mismatched live source PRs', async (t) => {
+  const cases = [
+    ['missing source number', null, {}, 'invalid_signal'],
+    ['string source number', '17', {}, 'invalid_signal'],
+    ['zero source number', 0, {}, 'invalid_signal'],
+    ['unsafe source number', Number.MAX_SAFE_INTEGER + 1, {}, 'invalid_signal'],
+    ['live PR number mismatch', 17, { sourcePr: sourcePr({ number: 18 }) }, 'live_pr_mismatch'],
+    ['unmerged live PR', 17, { sourcePr: sourcePr({ merged: false, merged_at: null, state: 'closed' }) }, 'not_merged'],
+    ['wrong live base', 17, { sourcePr: sourcePr({ base: { ref: 'main', sha: base, repo: { full_name: repo } } }) }, 'not_merged'],
+    ['forked live PR', 17, { sourcePr: sourcePr({ head: { ref: 'feature/topic', sha: head, repo: { full_name: 'other/fork' } } }) }, 'foreign_repository'],
+    ['missing live merge commit', 17, { sourcePr: sourcePr({ merge_commit_sha: null }) }, 'invalid_event'],
   ];
-  for (const [name, mutate, code] of variants) await t.test(name, async () => {
-    const f = fixture();
-    await assert.rejects(run(f, mutate(event())), errorCode(code));
-    assert.equal(f.calls.length, 0);
+  for (const [name, number, state, code] of cases) await t.test(name, async () => {
+    const f = fixture(state);
+    await assert.rejects(run(f, number), errorCode(code));
+    if (!Number.isSafeInteger(number) || number < 1) assert.equal(count(f.calls, 'getPullRequest'), 0);
+    assert.equal(count(f.calls, 'createPullRequest'), 0);
+    assert.equal(count(f.calls, 'dispatchWorkflow'), 0);
+    assert.equal(count(f.calls, 'mergePullRequest'), 0);
   });
 });
 
@@ -177,9 +179,9 @@ test('a newer experimental head superseding the successful source run blocks PR 
   assert.equal(count(f.calls, 'mergePullRequest'), 0);
 });
 
-test('the live source PR must still match the merged event identity', async () => {
+test('a live source PR whose merge commit is no longer the experimental tip cannot promote', async () => {
   const f = fixture({ sourcePr: sourcePr({ merge_commit_sha: base }) });
-  await assert.rejects(run(f, event()), errorCode('not_merged'));
+  assert.equal((await run(f, 17)).status, 'stale');
   assert.equal(count(f.calls, 'createPullRequest'), 0);
   assert.equal(count(f.calls, 'dispatchWorkflow'), 0);
   assert.equal(count(f.calls, 'mergePullRequest'), 0);
@@ -207,6 +209,7 @@ test('only one exact, completed, successful CI dispatch can authorize a merge', 
   const cases = [
     ['missing run', { runs: [] }, 'run_timeout'],
     ['wrong SHA', { runs: [dispatchRun({ head_sha: experimentalTip })] }, 'run_timeout'],
+    ['missing canonical tuple title', { runs: [dispatchRun({ display_title: undefined })] }, 'proof_missing'],
     ['duplicate runs', { runs: [dispatchRun(), dispatchRun({ id: runId + 1 })] }, 'duplicate_promotion'],
     ['failed run', { runs: [dispatchRun({ conclusion: 'failure' })] }, 'run_failed'],
     ['pending run', { runs: [dispatchRun({ status: 'in_progress', conclusion: null })] }, 'run_timeout'],
@@ -221,14 +224,37 @@ test('only one exact, completed, successful CI dispatch can authorize a merge', 
 });
 
 test('a successful latest proof attempt after an earlier failed proof is eligible', async () => {
-  const f = fixture({ runs: [
+  const f = fixture({ preexistingRuns: [
     dispatchRun({ id: runId, conclusion: 'failure', run_attempt: 1 }),
     dispatchRun({ id: runId, run_attempt: 2 }),
   ] });
   await run(f);
+  assert.equal(count(f.calls, 'dispatchWorkflow'), 0);
   assert.equal(count(f.calls, 'mergePullRequest'), 1);
 });
 
+test('a higher failed attempt is current and blocks the earlier successful attempt', async () => {
+  const f = fixture({ preexistingRuns: [
+    dispatchRun({ id: runId, run_attempt: 1 }),
+    dispatchRun({ id: runId, conclusion: 'failure', run_attempt: 2 }),
+  ] });
+  await assert.rejects(run(f), errorCode('run_failed'));
+  assert.equal(count(f.calls, 'dispatchWorkflow'), 0);
+  assert.equal(count(f.calls, 'mergePullRequest'), 0);
+});
+
+test('distinct prior exact-tuple workflow run IDs block promotion', async () => {
+  const f = fixture({ preexistingRuns: [dispatchRun(), dispatchRun({ id: runId + 1 })] });
+  await assert.rejects(run(f), errorCode('duplicate_promotion'));
+  assert.equal(count(f.calls, 'dispatchWorkflow'), 0);
+  assert.equal(count(f.calls, 'mergePullRequest'), 0);
+});
+test('an exact-tuple run cancelled before proof jobs still blocks a second dispatch', async () => {
+  const f = fixture({ preexistingRuns: [dispatchRun({ status: 'cancelled', conclusion: 'cancelled' })], jobs: [] });
+  await assert.rejects(run(f), errorCode('run_timeout'));
+  assert.equal(count(f.calls, 'dispatchWorkflow'), 0);
+  assert.equal(count(f.calls, 'mergePullRequest'), 0);
+});
 test('missing, failed, or skipped required proof, gate, and lane jobs cannot merge', async (t) => {
   const cases = [
     ['missing exact proof job', (jobs) => jobs.filter((job) => !job.name.startsWith('promotion proof')), 'run_timeout'],

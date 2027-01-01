@@ -33,27 +33,25 @@ const fullName = (value) => typeof value === 'string' ? value.toLowerCase() : ''
 const sameRepository = (actual, expected) => fullName(actual) === fullName(expected)
 const isSha = (value) => typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value)
 const isWorkflowPath = (path, expected, branch) => path === expected || path === `${expected}@refs/heads/${branch}`
+const isCanonicalPromotionTitle = (title) => typeof title === 'string' &&
+  /^promotion proof pr=[1-9][0-9]* head=[0-9a-f]{40} base=[0-9a-f]{40} tree=[0-9a-f]{40}$/.test(title)
 const result = (status, extra = {}) => ({ status, ...extra })
 
-const validateTrigger = (event, repository, config) => {
-  if (event?.eventName !== 'pull_request' || event.action !== 'closed' || !event.pull_request) {
-    fail('invalid_event', 'Promotion requires a closed pull request event.')
+const validateSourcePr = (number, pr, repository, config) => {
+  if (!Number.isSafeInteger(number) || number < 1) {
+    fail('invalid_signal', 'The promotion signal must include a positive source pull-request number.')
   }
-
-  const sourcePr = event.pull_request
-  if (!sameRepository(event.repository?.full_name, repository) || event.repository?.fork === true ||
-      !sameRepository(sourcePr.head?.repo?.full_name, repository) ||
-      !sameRepository(sourcePr.base?.repo?.full_name, repository)) {
-    fail('foreign_repository', 'Promotion accepts only same-repository pull requests.')
+  if (!pr || pr.number !== number) fail('live_pr_mismatch', 'The live source pull request does not match the signal number.')
+  if (!sameRepository(pr.head?.repo?.full_name, repository) || !sameRepository(pr.base?.repo?.full_name, repository)) {
+    fail('foreign_repository', 'Promotion accepts only pull requests whose head and base are in this repository.')
   }
-  if (!sourcePr.merged || !sourcePr.merged_at || sourcePr.state !== 'closed' ||
-      sourcePr.base?.ref !== config.experimentalBranch) {
+  if (!pr.merged || !pr.merged_at || pr.state !== 'closed' || pr.base?.ref !== config.experimentalBranch) {
     fail('not_merged', 'Only a merged pull request into the experimental branch can start promotion.')
   }
-  if (!Number.isSafeInteger(sourcePr.number) || sourcePr.number < 1 || !isSha(sourcePr.merge_commit_sha)) {
+  if (!isSha(pr.merge_commit_sha) || !Number.isFinite(Date.parse(pr.created_at))) {
     fail('invalid_event', 'The merged source pull request has no valid merge commit identity.')
   }
-  return sourcePr
+  return pr
 }
 
 const assertPromotionPullRequest = (pr, repository, config, headSha, baseSha) => {
@@ -94,11 +92,16 @@ const requireSuccessfulJob = (jobs, name, missingCode, failedCode) => {
 }
 
 const verifyRun = async (run, inputs, expectedSourceSha, config, deps, jobs = undefined) => {
-  if (!isWorkflowPath(run.path, config.ciWorkflow.path, config.defaultBranch) || run.event !== 'workflow_dispatch' ||
-      run.head_branch !== config.defaultBranch || run.head_sha !== expectedSourceSha ||
-      !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) return { candidate: false, successful: false }
-  const liveJobs = jobs ?? await deps.github.getWorkflowRunJobs(run.id)
   const expectedProof = proofJobName(inputs, config)
+  if (!isWorkflowPath(run.path, config.ciWorkflow.path, config.defaultBranch) || run.event !== 'workflow_dispatch' ||
+      run.head_branch !== config.defaultBranch || run.head_sha !== expectedSourceSha) {
+    return { candidate: false, successful: false }
+  }
+  if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1 || !isCanonicalPromotionTitle(run.display_title)) {
+    fail('proof_missing', `CI run ${run.id} is missing a valid attempt or canonical promotion tuple title.`)
+  }
+  if (run.display_title !== expectedProof) return { candidate: false, successful: false }
+  const liveJobs = jobs ?? await deps.github.getWorkflowRunJobs(run.id)
   const proofs = liveJobs.filter((job) => job.name === expectedProof)
   if (proofs.length > 1) fail('duplicate_promotion', `CI run ${run.id} has duplicate promotion proof jobs.`)
   if (proofs.length === 0) return { candidate: false, successful: false }
@@ -114,7 +117,34 @@ const verifyRun = async (run, inputs, expectedSourceSha, config, deps, jobs = un
   if (run.conclusion !== 'success') fail('run_failed', `CI workflow run ${run.id} did not complete successfully.`)
   return { candidate: true, successful: true }
 }
-const findProofRun = async (dispatchTime, inputs, expectedSourceSha, config, deps, priorRunIds) => {
+const findExactRunIdentities = async (runs, inputs, expectedSourceSha, config, deps) => {
+  const latestAttempts = new Map()
+  for (const run of runs) {
+    const prior = latestAttempts.get(run.id)
+    if (!prior || run.run_attempt > prior.run_attempt) latestAttempts.set(run.id, run)
+  }
+  const expectedProof = proofJobName(inputs, config)
+  const identities = []
+  for (const run of latestAttempts.values()) {
+    if (!isWorkflowPath(run.path, config.ciWorkflow.path, config.defaultBranch) ||
+        run.event !== 'workflow_dispatch' || run.head_branch !== config.defaultBranch || run.head_sha !== expectedSourceSha) continue
+    if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) {
+      fail('proof_missing', `CI run ${run.id} is missing a valid run attempt.`)
+    }
+    if (!isCanonicalPromotionTitle(run.display_title)) {
+      fail('proof_missing', `CI run ${run.id} is missing a valid canonical promotion tuple title.`)
+    }
+    const jobs = await deps.github.getWorkflowRunJobs(run.id)
+    const exactProofs = jobs.filter((job) => job.name === expectedProof)
+    if (exactProofs.length > 1) fail('duplicate_promotion', `CI run ${run.id} has duplicate promotion proof jobs.`)
+    // display_title identifies an interrupted run; it never substitutes for verifyRun's live proof check.
+    if (run.display_title === expectedProof) identities.push(run)
+    else if (exactProofs.length === 1) fail('proof_failed', `CI run ${run.id} proof job disagrees with its canonical tuple title.`)
+  }
+  if (identities.length > 1) fail('duplicate_promotion', 'More than one exact CI run identity exists for this promotion.')
+  return identities
+}
+const findProofRun = async (dispatchTime, inputs, expectedSourceSha, config, deps) => {
   // GitHub timestamps are second-granular; admit the full dispatch second, then verify the exact tuple below.
   const admissionFloor = Math.floor(dispatchTime / 1000) * 1000
   for (let poll = 0; poll < MAX_CI_POLL_ATTEMPTS; poll += 1) {
@@ -124,20 +154,14 @@ const findProofRun = async (dispatchTime, inputs, expectedSourceSha, config, dep
       branch: config.defaultBranch,
       createdAfter: new Date(admissionFloor).toISOString(),
     })
-    const latestAttempts = new Map()
-    for (const run of runs) {
-      const prior = latestAttempts.get(run.id)
-      if (!prior || run.run_attempt > prior.run_attempt) latestAttempts.set(run.id, run)
-    }
+    const exactRuns = await findExactRunIdentities(runs, inputs, expectedSourceSha, config, deps)
     const candidates = []
-    for (const run of latestAttempts.values()) {
-      if (priorRunIds.has(run.id)) continue
+    for (const run of exactRuns) {
       const startedAt = Date.parse(run.run_started_at ?? run.created_at ?? '')
       if (!Number.isFinite(startedAt) || startedAt < admissionFloor) continue
       const verified = await verifyRun(run, inputs, expectedSourceSha, config, deps)
       if (verified.candidate) candidates.push({ run, successful: verified.successful })
     }
-    if (candidates.length > 1) fail('duplicate_promotion', 'More than one exact CI proof run exists for this promotion.')
     if (candidates.length === 1 && candidates[0].successful) return candidates[0].run
     await deps.sleep(CI_POLL_DELAY_MS)
   }
@@ -150,23 +174,19 @@ const findProofRun = async (dispatchTime, inputs, expectedSourceSha, config, dep
  * @returns {Promise<{status: string, pr: number|null, runId: number|null, mergeSha: string|null}>}
  * @throws {PromotionError} When source identity, candidate freshness or CI evidence is unsafe.
  */
-export async function runPromotion(event, deps) {
+export async function runPromotion(sourcePrNumber, deps) {
   const config = deps.config
   if (!config?.experimentalBranch || !config?.defaultBranch || !config?.ciWorkflow?.file ||
       !config?.ciWorkflow?.path || !config?.gateJobName || !config?.promotionProofPrefix ||
       !Array.isArray(config.requiredJobNames) || config.requiredJobNames.length === 0) {
     fail('invalid_config', 'Promotion requires explicit branch, workflow, gate and proof names.')
   }
-  const repository = deps.repository
-  const sourceEventPr = validateTrigger(event, repository, config)
-  const sourcePr = await deps.github.getPullRequest(sourceEventPr.number)
-  if (!sourcePr?.merged || sourcePr.state !== 'closed' || !sourcePr.merged_at ||
-      sourcePr.merge_commit_sha !== sourceEventPr.merge_commit_sha ||
-      sourcePr.head?.sha !== sourceEventPr.head?.sha || sourcePr.base?.ref !== config.experimentalBranch ||
-      !sameRepository(sourcePr.head?.repo?.full_name, repository) ||
-      !sameRepository(sourcePr.base?.repo?.full_name, repository)) {
-    fail('not_merged', 'The live source pull request no longer matches the merged experimental event.')
+  if (!Number.isSafeInteger(sourcePrNumber) || sourcePrNumber < 1) {
+    fail('invalid_signal', 'The promotion signal must include a positive source pull-request number.')
   }
+  const repository = deps.repository
+  const sourcePr = validateSourcePr(sourcePrNumber,
+    await deps.github.getPullRequest(sourcePrNumber), repository, config)
   const current = await deps.github.getBranchHeads()
   if (!isSha(current[config.experimentalBranch]) || !isSha(current[config.defaultBranch])) {
     fail('stale_candidate', 'Could not read current branch heads.')
@@ -213,17 +233,21 @@ export async function runPromotion(event, deps) {
   }
   if (!isSha(inputs.promotion_tree)) fail('no_merge_candidate', 'GitHub did not provide the promotion merge tree.')
 
-  const dispatchTime = deps.now()
-  const admissionFloor = Math.floor(dispatchTime / 1000) * 1000
   const priorRuns = await deps.github.listWorkflowRuns({
     workflow: config.ciWorkflow.file,
     event: 'workflow_dispatch',
     branch: config.defaultBranch,
-    createdAfter: new Date(admissionFloor).toISOString(),
+    createdAfter: sourcePr.created_at,
   })
-  const priorRunIds = new Set(priorRuns.map((run) => run.id))
-  await deps.github.dispatchWorkflow({ workflow: config.ciWorkflow.file, ref: config.defaultBranch, inputs })
-  const proofRun = await findProofRun(dispatchTime, inputs, inputs.promotion_base, config, deps, priorRunIds)
+  const priorProofRuns = await findExactRunIdentities(priorRuns, inputs, inputs.promotion_base, config, deps)
+  let proofRun
+  if (priorProofRuns.length === 1) {
+    proofRun = await findProofRun(Date.parse(sourcePr.created_at), inputs, inputs.promotion_base, config, deps)
+  } else {
+    const dispatchTime = deps.now()
+    await deps.github.dispatchWorkflow({ workflow: config.ciWorkflow.file, ref: config.defaultBranch, inputs })
+    proofRun = await findProofRun(dispatchTime, inputs, inputs.promotion_base, config, deps)
+  }
 
   const latestBranches = await deps.github.getBranchHeads()
   const latestPr = await getPreparedPromotionPr(firstPr.number, repository, config,
@@ -310,7 +334,14 @@ async function main() {
   const eventPath = process.env.GITHUB_EVENT_PATH
   const token = process.env.GITHUB_TOKEN
   if (!repository || !eventPath || !token) throw new Error('Promotion requires GITHUB_REPOSITORY, GITHUB_EVENT_PATH and GITHUB_TOKEN.')
+  if (process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch') throw new Error('Promotion writer requires workflow_dispatch from trusted main.')
   const payload = JSON.parse(await readFile(eventPath, 'utf8'))
+  const sourcePrText = payload.inputs?.source_pr
+  if (typeof sourcePrText !== 'string' || !/^[1-9][0-9]*$/.test(sourcePrText)) {
+    throw new PromotionError('invalid_signal', 'The promotion signal must include a positive source pull-request number.')
+  }
+  const sourcePrNumber = Number(sourcePrText)
+  if (!Number.isSafeInteger(sourcePrNumber)) throw new PromotionError('invalid_signal', 'The promotion signal number is outside the safe range.')
   const config = {
     experimentalBranch: 'experimental',
     defaultBranch: 'main',
@@ -319,13 +350,7 @@ async function main() {
     promotionProofPrefix: 'promotion proof',
     requiredJobNames: ['Plugins (validate and hook tests)', 'Pet Hatchery (Python tests)'],
   }
-  const event = {
-    eventName: process.env.GITHUB_EVENT_NAME,
-    action: payload.action,
-    repository: payload.repository,
-    pull_request: payload.pull_request,
-  }
-  const output = await runPromotion(event, {
+  const output = await runPromotion(sourcePrNumber, {
     repository,
     config,
     github: apiClient({ repository, token, apiUrl: process.env.GITHUB_API_URL ?? 'https://api.github.com', config }),
